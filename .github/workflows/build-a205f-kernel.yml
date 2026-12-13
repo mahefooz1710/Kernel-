@@ -1,0 +1,1961 @@
+name: MaheFooZ1710 A205F Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel source repo (owner/name). Use your ROM's kernel repo here if you know it."
+        default: "iamrh420/kernel_samsung_universal7885"
+      kernel_branch:
+        description: "Kernel branch"
+        default: "R15-DEV"
+      defconfig:
+        description: "Defconfig"
+        default: "exynos7885-a20_defconfig"
+      toolchain:
+        description: "Clang toolchain"
+        type: choice
+        default: vortex14
+        options: [vortex14, proton13]
+      localversion:
+        description: "Kernel version suffix (shown in Settings > About phone)"
+        default: "-MaheFooZ1710"
+      zram_lz4:
+        description: "Make LZ4 the default zram algorithm"
+        type: boolean
+        default: true
+      safe_tweaks:
+        description: "Enable harmless extra schedulers/TCP options only if this kernel has them (defaults do not change)"
+        type: boolean
+        default: true
+      use_ccache:
+        description: "Use ccache (rebuilds are much faster)"
+        type: boolean
+        default: true
+      patch_urls:
+        description: "Optional raw .patch URLs (https only, space separated). One failure stops the build."
+        default: ""
+      build_recovery:
+        description: "Also build TWRP 12.1 for the A205F (separate job; any failure fails the run and names the error)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mahefooz1710-a205f-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 170
+    env:
+      KREPO: ${{ inputs.kernel_repo }}
+      KBRANCH: ${{ inputs.kernel_branch }}
+      DEFCONFIG: ${{ inputs.defconfig }}
+      TCSEL: ${{ inputs.toolchain }}
+      LV: ${{ inputs.localversion }}
+      ZLZ4: ${{ inputs.zram_lz4 }}
+      SAFE_TWEAKS: ${{ inputs.safe_tweaks }}
+      USE_CCACHE: ${{ inputs.use_ccache }}
+      MAX_IMAGE_MIB: 28
+    steps:
+      - name: Validate inputs
+        run: |
+          [[ "$KREPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "bad kernel_repo"; exit 1; }
+          [[ "$KBRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || { echo "bad kernel_branch"; exit 1; }
+          [[ "$DEFCONFIG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad defconfig"; exit 1; }
+          [[ "$LV" =~ ^-[A-Za-z0-9._]+$ ]] || { echo "localversion must start with - and use only letters, digits, . or _"; exit 1; }
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison flex libssl-dev libelf-dev zip unzip xz-utils lz4 cpio python3 python3-pil fonts-dejavu-core gawk ccache curl
+
+      - name: Write installer sources (1/4)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/mf-src"
+          cd "$GITHUB_WORKSPACE/mf-src" || exit 1
+          cat > install.sh <<'MF_INSTALL_SH'
+          #!/sbin/sh
+          # MaheFooZ1710 TeachAddict - A205F installer engine (runs inside AROMA or the no-AROMA zip)
+          MF=${MF:-/tmp/mf}; AP=${AP:-/tmp/aroma}; BB=$MF/tools/busybox
+          PD=${MF_PARTDIR:-/dev/block/platform/13500000.dwmmc0/by-name}
+          DATA=${MF_DATA:-/data}; MD=$DATA/adb/modules/mahefooz1710
+          LOGF=; RESF=; LD=
+          up(){ echo "ui_print $1"; echo "ui_print"; [ -n "$LOGF" ] && echo "$1" >> "$LOGF"; }
+          ok(){ [ -n "$RESF" ] && echo "[PASS] $1${2:+ - $2}" >> "$RESF"; return 0; }
+          bad(){ [ -n "$RESF" ] && echo "[FAIL] $1${2:+ - $2}" >> "$RESF"; return 0; }
+          skip(){ [ -n "$RESF" ] && echo "[SKIP] $1${2:+ - $2}" >> "$RESF"; return 0; }
+          FLASHED=0
+          die(){
+            bad "ABORT" "$1"
+            up "!! $1"
+            if [ "$FLASHED" = 1 ]; then up "!! The kernel is ALREADY flashed. DO NOT REBOOT - run this zip again and choose Restore Backup."
+            else up "!! Aborted - nothing further was changed."; fi
+            exit 1
+          }
+          logsetup(){
+            [ -z "$MF_TEST" ] && mount /data 2>/dev/null
+            LD=$DATA/adb/mahefooz1710-logs
+            mkdir -p "$LD" 2>/dev/null || LD=/tmp/mfz-logs
+            mkdir -p "$LD" 2>/dev/null
+            TSL=$(date +%Y%m%d-%H%M%S 2>/dev/null || echo run)
+            LOGF=$LD/install_$TSL.log; RESF=$LD/.res_$TSL
+            : > "$LOGF"; : > "$RESF"
+            echo "MaheFooZ1710 installer log $TSL | menu=$MENU variant=$VARIANT kernel=$KREL" >> "$LOGF"
+            for old in $(ls -1t "$LD"/install_*.log 2>/dev/null | tail -n +11); do rm -f "$old" "$LD/.res_$(basename "$old" .log | cut -d_ -f2)"; done
+          }
+          finish(){ # runs on every exit: merged PASS/FAIL table in the recovery UI + log copies for later analysis
+            [ -n "$LOGF" ] || return 0
+            up ""; up "================ RESULT TABLE ================"
+            while IFS= read -r l; do up "$l"; done < "$RESF"
+            [ -f /tmp/recovery.log ] && cp /tmp/recovery.log "$LD/recovery_$TSL.log" 2>/dev/null
+            if B2=$(find_bkroot 2>/dev/null); then mkdir -p "$B2/MaheFooZ1710/logs" && cp "$LOGF" "$B2/MaheFooZ1710/logs/" 2>/dev/null && [ -f "$LD/recovery_$TSL.log" ] && cp "$LD/recovery_$TSL.log" "$B2/MaheFooZ1710/logs/"; fi
+            up "log: $LOGF"
+          }
+          gp(){ grep "^$2=" "$AP/$1" 2>/dev/null | head -1 | cut -d= -f2; }
+          part(){ for n in "$1" "$(echo "$1" | tr a-z A-Z)"; do [ -e "$PD/$n" ] && { echo "$PD/$n"; return 0; }; done; return 1; }
+          if [ -z "$MF_TEST" ]; then
+            mkdir -p $MF/tools/bin && $BB --install -s $MF/tools/bin 2>/dev/null
+            export PATH=$PATH:$MF/tools/bin   # recovery tools first, busybox only fills the gaps
+          fi
+          fixctx(){ setfattr -n security.selinux -v u:object_r:system_file:s0 "$1" 2>/dev/null || chcon u:object_r:system_file:s0 "$1" 2>/dev/null || true; }
+          verify_write(){ # $1 = image file, $2 = partition: read back and compare (skipped if cmp is missing)
+            command -v cmp >/dev/null 2>&1 || return 0
+            sz=$(wc -c < "$1"); dd if="$2" bs=4096 count=$(((sz + 4095) / 4096)) 2>/dev/null | head -c "$sz" | cmp -s - "$1"
+          }
+          real_fs(){ # reject the recovery RAM disk: a "backup" there vanishes on reboot
+            [ -n "$MF_TEST" ] && return 0
+            f=$(df -P "$1" 2>/dev/null | tail -1 | cut -d' ' -f1)
+            case "$f" in ""|rootfs|tmpfs|ramfs|none) return 1;; esac
+            return 0
+          }
+          blk_size(){ b=$(readlink -f "$1" 2>/dev/null); [ -n "$b" ] || b=$1; z=$(cat "${MF_SYSBLK:-/sys/class/block}/$(basename "$b")/size" 2>/dev/null); [ -n "$z" ] && echo $((z * 512)); }
+          FEAT_ZEN=1; FEAT_BFQ=1; FEAT_CFQ=1; FEAT_WESTWOOD=1; FEAT_BBR=0; FEAT_KSU=0; VARIANT=base; KIMG_SIZE=; KREL=; KUNAME_V=
+          [ -f "$MF/features.conf" ] && . "$MF/features.conf"
+
+          find_bkroot(){
+            [ -z "$MF_TEST" ] && mount /data 2>/dev/null
+            for d in ${MF_BKROOT:-/sdcard /data/media/0 /external_sd /sdcard1 /usb_otg}; do
+              [ -d "$d" ] && real_fs "$d" && touch "$d/.mf_w" 2>/dev/null && { rm -f "$d/.mf_w"; echo "$d"; return 0; }
+            done; return 1
+          }
+          SYS=; SYSM=; INIT=
+          locate_sys(){
+            [ -n "$SYS" ] && return 0
+            if [ -n "$MF_SYSDIR" ]; then SYS=$MF_SYSDIR; return 0; fi
+            for m in /system_root /system "$ANDROID_ROOT"; do
+              [ -n "$m" ] || continue
+              mount "$m" 2>/dev/null
+              for s in "$m/system" "$m"; do
+                if [ -f "$s/build.prop" ] && [ -d "$s/etc" ] && [ -d "$s/bin" ]; then SYS=$s; SYSM=$m; return 0; fi
+              done
+            done
+            return 1
+          }
+          sys_rw(){
+            locate_sys || return 1
+            if [ -n "$MF_SYSDIR" ]; then
+              [ -n "$MF_SYSRO" ] && return 1
+              INIT=$SYS/etc/init; mkdir -p "$INIT"; return 0
+            fi
+            mount -o rw,remount -t auto "$SYSM" 2>/dev/null
+            touch "$SYS/etc/init/.mf_w" 2>/dev/null || return 1
+            rm -f "$SYS/etc/init/.mf_w"; INIT=$SYS/etc/init; return 0
+          }
+          has_magisk(){   # a real module manager (Magisk / KernelSU / APatch) is installed - a stale modules dir alone is not enough
+            [ -z "$MF_TEST" ] && mount /data 2>/dev/null
+            [ -d "$DATA/adb/magisk" ] || [ -f "$DATA/adb/magisk.db" ] || [ -d "$DATA/adb/ksu" ] || [ -f "$DATA/adb/ksud" ] || [ -d "$DATA/adb/ap" ]
+          }
+          is_magisk(){    # Magisk itself (KernelSU also has /data/adb/modules, so that is not enough)
+            [ -z "$MF_TEST" ] && mount /data 2>/dev/null
+            [ -d "$DATA/adb/magisk" ] || [ -f "$DATA/adb/magisk.db" ]
+          }
+          find_backup(){  # $1 = backup root, $2 = file that must exist; prints newest backup dir having it
+            for d in $(ls -1d "$1"/MaheFooZ1710/backup-* 2>/dev/null | sort -r); do
+              [ -s "$d/$2" ] && { echo "$d"; return 0; }
+            done
+            return 1
+          }
+          restore_anim(){ # $1 = backup dir; undo every boot animation file the installer replaced or created in /system
+            M="$1/anim/map.txt"; [ -s "$M" ] || return 0
+            while IFS='|' read -r b p; do
+              if [ "$b" = NEW ]; then rm -f "$p"
+              elif [ -s "$1/anim/$b" ]; then cp -f "$1/anim/$b" "$p"; fi
+            done < "$M"
+            up "  boot animation restored"
+          }
+          anim_note(){ # Android 13+ may load the animation from an APEX first
+            locate_sys || return 0
+            for a in "$SYS"/apex/*ootanim*; do
+              [ -e "$a" ] && { up "!  ROM ships a bootanimation APEX - if the animation does not change after reboot, the ROM prefers that one"; return 0; }
+            done
+          }
+
+          do_restore(){
+            BK=$(find_bkroot) || die "No writable storage found for backups."
+            L=$(find_backup "$BK" boot.img) || die "No valid MaheFooZ1710 backup found in $BK/MaheFooZ1710/"
+            up "- Restoring backup: $(basename "$L")"
+            RF=0
+            for n in boot dtb dtbo; do
+              if [ -s "$L/$n.img" ] && T=$(part $n); then
+                dd if="$L/$n.img" of="$T" bs=4096 2>/dev/null
+                if verify_write "$L/$n.img" "$T"; then up "  restored $n (verified)"; else up "!! $n restore verification FAILED"; RF=1; fi
+              fi
+            done
+            sync
+            if [ -d "$MD" ]; then rm -rf "$MD" && up "  removed Magisk tweak module"; fi
+            if sys_rw; then
+              rm -f "$INIT/init.mahefooz.rc" && up "  removed init.mahefooz.rc"
+              restore_anim "$L"
+            fi
+            if [ "$RF" = 1 ]; then up "!! Restore had errors - do NOT reboot, run Restore again."; exit 1; fi
+            up "- Restore finished. Reboot now."
+            exit 0
+          }
+          do_untweak(){
+            up "- Removing MaheFooZ1710 ROM tweaks (kernel is NOT touched)"
+            if [ -d "$MD" ]; then rm -rf "$MD" && up "  removed Magisk tweak module"; fi
+            if sys_rw; then
+              rm -f "$INIT/init.mahefooz.rc" && up "  removed init.mahefooz.rc"
+              if BK=$(find_bkroot) && L=$(find_backup "$BK" anim/map.txt); then restore_anim "$L"; fi
+            else
+              up "  (/system is read-only here - only the Magisk module was removed)"
+            fi
+            up "- Done. Reboot now."
+            exit 0
+          }
+          do_export(){ # read-only: dumps what is needed to build a boot-logo / charging-animation / warning-screen mod that fits THIS phone
+            BK=$(find_bkroot) || die "No writable storage for the export."
+            D=$BK/MaheFooZ1710/export-$(date +%Y%m%d-%H%M%S 2>/dev/null || echo manual)
+            mkdir -p "$D" || die "Cannot create $D"
+            up "- Exporting device info to $D (read-only, nothing is changed)"
+            T=$(part param) && dd if="$T" of="$D/param.img" bs=4096 2>/dev/null && up "  param partition saved ($(wc -c < "$D/param.img") bytes)"
+            T=$(part boot) && dd if="$T" of="$D/boot_current.img" bs=4096 2>/dev/null
+            getprop > "$D/getprop.txt" 2>/dev/null
+            ls -l "$PD" > "$D/by-name.txt" 2>/dev/null; cat /proc/partitions > "$D/partitions.txt" 2>/dev/null
+            mkdir -p /tmp/mfx/ub && unzip -o -q "$MF/kernel/kernel.zip" tools/magiskboot -d /tmp/mfx 2>/dev/null
+            MB=/tmp/mfx/tools/magiskboot
+            if [ -x "$MB" ] && [ -s "$D/boot_current.img" ]; then
+              ( cd /tmp/mfx/ub && "$MB" unpack "$D/boot_current.img" >/dev/null 2>&1 )
+              if [ -s /tmp/mfx/ub/ramdisk.cpio ]; then
+                cp /tmp/mfx/ub/ramdisk.cpio "$D/ramdisk_current.cpio"; mkdir -p "$D/ramdisk_files"
+                ( cd "$D/ramdisk_files" && "$MB" cpio /tmp/mfx/ub/ramdisk.cpio extract >/dev/null 2>&1 )
+                up "  boot ramdisk saved (charger / init resources)"
+              fi
+            fi
+            if locate_sys; then
+              for c in "$SYS/etc/res/images/charger" "$SYS/res/images/charger"; do
+                [ -d "$c" ] && { mkdir -p "$D/system_charger"; cp -r "$c" "$D/system_charger/" 2>/dev/null; up "  system charger resources saved"; }
+              done
+            fi
+            rm -f "$D/boot_current.img"
+            mkdir -p "$D/logs"; cp "$DATA"/adb/mahefooz1710-logs/* "$D/logs/" 2>/dev/null; cp /tmp/recovery.log "$D/logs/recovery_now.log" 2>/dev/null
+            echo "MaheFooZ1710 export - send this folder (param.img, ramdisk_current.cpio, getprop.txt) to get a boot-logo / charging animation made exactly for this phone." > "$D/README.txt"
+            ok "export device info" "$D"
+            up "- Export done: $D"
+            exit 0
+          }
+
+          MENU=$(gp menu.prop selected)
+          logsetup
+          trap finish EXIT
+          up "============================================"
+          up "   MaheFooZ1710(tm) TeachAddict(c)"
+          up "   A205F kernel installer"
+          up "============================================"
+          [ -e "$(part boot)" ] || die "Boot partition not found - is this really an A205F?"
+          IDS="$(getprop ro.product.device) $(getprop ro.product.model) $(getprop ro.build.product)"
+          up "- Device: $IDS"
+          if [ -n "$(echo "$IDS" | tr -d ' ')" ]; then
+            echo "$IDS" | grep -qiwE 'a20|a20dd|a205[a-z]*' || die "This zip is only for Galaxy A20 (SM-A205F)."
+            ok "device check" "$IDS"
+          else
+            up "!  Device name not readable in this recovery - continuing, boot partition matches"
+          fi
+          [ "$MENU" = 3 ] && do_restore
+          [ "$MENU" = 4 ] && do_untweak
+          [ "$MENU" = 5 ] && do_export
+          if [ "$VARIANT" = ksu ] && is_magisk; then
+            die "This is the KernelSU build but Magisk is installed - they conflict. Use the base zip, or remove Magisk first."
+          fi
+
+          if [ "$MENU" = 1 ]; then
+            case "$(gp smart.prop selected.1)" in
+              2) DTBI=1; PROF=1; FASTO=1;;                                       # Balanced
+              3) DTBI=2; PROF=2; FASTO=1;;                                       # Smooth and Fast
+              4) DTBI=1; PROF=3; FASTO=2;;                                       # Battery
+              5) DTBI=1; PROF=4; FASTO=1;;                                       # Gaming
+              *) DTBI=1; PROF=5; FASTO=2; USBF=2; NETB=2; BOOTB=2;;              # Baseline + full logging (default)
+            esac
+            SEL=1; IOS=1; ANIM=1; BK=1; VER=2
+          else
+            DTBI=$(gp customize.prop selected.1); SEL=$(gp customize.prop selected.2)
+            PROF=$(gp customize.prop selected.3); FASTO=$(gp customize.prop selected.4)
+            IOS=$(gp customize.prop selected.5); ANIM=$(gp customize.prop selected.6)
+            BK=$(gp customize.prop selected.7); VER=$(gp customize.prop selected.8)
+            TCPI=$(gp customize.prop selected.9); MEMI=$(gp customize.prop selected.10)
+            USBF=$(gp customize.prop selected.11); NETB=$(gp customize.prop selected.12); BOOTB=$(gp customize.prop selected.13)
+          fi
+          DTBI=${DTBI:-1}; SEL=${SEL:-1}; PROF=${PROF:-1}; FASTO=${FASTO:-1}
+          IOS=${IOS:-1}; ANIM=${ANIM:-1}; BK=${BK:-1}; VER=${VER:-2}; TCPI=${TCPI:-1}; MEMI=${MEMI:-1}
+          USBF=${USBF:-1}; NETB=${NETB:-1}; BOOTB=${BOOTB:-1}
+          # DTB sets (no overclock offered): 9 = stock limits, 3 = stock limits + high floor
+          case $DTBI in 1) N=9;; 2) N=3;; *) N=;; esac
+          [ "$SEL" = 2 ] && SD=perm || SD=enf
+          case $IOS in 2) SCHED=bfq;; 3) SCHED=cfq;; *) SCHED=zen;; esac
+          case $SCHED in
+            zen) [ "$FEAT_ZEN" = 1 ] || { up "!  zen not in this kernel - using cfq"; SCHED=cfq; };;
+            bfq) [ "$FEAT_BFQ" = 1 ] || { up "!  bfq not in this kernel - using zen"; SCHED=zen; };;
+            cfq) [ "$FEAT_CFQ" = 1 ] || { up "!  cfq not in this kernel - using zen"; SCHED=zen; };;
+          esac
+          TCP=; case $TCPI in
+            2) if [ "$FEAT_WESTWOOD" = 1 ]; then TCP=westwood; else up "!  westwood not in this kernel - TCP left at default"; fi;;
+            3) if [ "$FEAT_BBR" = 1 ]; then TCP=bbr; else up "!  bbr not in this kernel - TCP left at default"; fi;;
+          esac
+          SWAP=; case $MEMI in 2) SWAP=80;; 3) SWAP=100;; esac
+
+          PSZ=$(blk_size "$(part boot)")
+          if [ -n "$PSZ" ] && [ -n "$KIMG_SIZE" ]; then
+            up "- Boot partition $((PSZ / 1048576)) MiB | kernel image $((KIMG_SIZE / 1048576)) MiB"
+            [ "$PSZ" -lt $((KIMG_SIZE + 1048576)) ] && die "Boot partition is too small for this kernel."
+            ok "boot partition size" "$((PSZ / 1048576)) MiB partition, $((KIMG_SIZE / 1048576)) MiB kernel"
+          fi
+          BD=
+          if [ "$BK" = 1 ]; then
+            up "- [1/6] Backing up current boot / dtb / dtbo"
+            BR=$(find_bkroot) || die "No writable storage for backup. Choose 'Backup: OFF' in Custom install if you accept the risk."
+            BD=$BR/MaheFooZ1710/backup-$(date +%Y%m%d-%H%M%S 2>/dev/null || echo manual)
+            bkfail(){ rm -rf "$BD"; die "$1"; }
+            mkdir -p "$BD" || die "Cannot create $BD"
+            for n in boot dtb dtbo; do
+              T=$(part $n) || continue
+              dd if="$T" of="$BD/$n.img" bs=4096 2>/dev/null
+              [ -s "$BD/$n.img" ] || bkfail "$n backup failed (empty file)."
+              if command -v cmp >/dev/null 2>&1; then cmp -s "$T" "$BD/$n.img" || bkfail "$n backup does not match the partition (storage full?)."; fi
+            done
+            [ -s "$BD/boot.img" ] || bkfail "Boot partition could not be backed up."
+            echo "MaheFooZ1710 backup $(date 2>/dev/null)" > "$BD/info.txt"
+            up "  saved + verified: $BD"
+            ok "backup boot/dtb/dtbo (read-back compared)" "$BD"
+          else
+            up "- [1/6] Backup skipped (your choice)"
+            skip "backup" "turned off by you"
+          fi
+
+          up "- [2/6] Flashing kernel"
+          $BB sh $MF/kernel/update-binary dummy 1 $MF/kernel/kernel.zip || die "Kernel flash failed - boot image untouched or restorable from backup."
+          FLASHED=1
+          ok "kernel flash (AnyKernel3)"
+          if [ -n "$KREL" ]; then   # proof 1: the new kernel's version string is physically inside the boot partition
+            dd if="$(part boot)" bs=1048576 2>/dev/null | grep -q -- "Linux version $KREL"
+            case $? in
+              0) up "  proof: kernel '$KREL' is inside the boot partition"; ok "proof: kernel string inside boot partition" "$KREL";;
+              1) die "Kernel string '$KREL' NOT found in the boot partition after flashing.";;
+              *) up "!  could not scan the boot partition (grep error) - verification will happen after first boot";;
+            esac
+          fi
+
+          if [ -n "$N" ]; then
+            up "- [3/6] Flashing DTB set $N ($SD)"
+            T=$(part dtb) || die "dtb partition not found"
+            [ -s "$MF/dtb/$SD/$N/dtb.img" ] || die "DTB image missing in zip"
+            dd if="$MF/dtb/$SD/$N/dtb.img" of="$T" bs=4096 2>/dev/null || die "DTB write failed"
+            verify_write "$MF/dtb/$SD/$N/dtb.img" "$T" || die "DTB verification failed"
+            ok "DTB set $N ($SD) written + read-back verified"
+          else
+            up "- [3/6] DTB untouched (your choice)"
+            skip "DTB" "not touched (your choice)"
+          fi
+          if [ "$VER" = 1 ]; then
+            up "  Flashing patched DTBO (dm-verity)"
+            T=$(part dtbo) || die "dtbo partition not found"
+            dd if="$MF/dtbo/dtbo.img" of="$T" bs=4096 2>/dev/null || die "DTBO write failed"
+            verify_write "$MF/dtbo/dtbo.img" "$T" || die "DTBO verification failed"
+            ok "patched DTBO written + read-back verified"
+          fi
+          sync
+
+          # ------------------------------------------------------------------ runtime tweaks
+          tw_lines(){   # "node value" per line; values may contain spaces
+            case $PROF in
+              2) G=interactive; UP=430; DN=180; PE=N;;
+              3) G=smartmax;    UP=700; DN=256; PE=Y;;
+              4) G=blu_active;  UP=430; DN=150; PE=N;;
+              *) G=interactive; UP=524; DN=214; PE=Y;;
+            esac
+            echo "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor $G"
+            echo "/sys/devices/system/cpu/cpu6/cpufreq/scaling_governor $G"
+            echo "/sys/kernel/hmp/up_threshold $UP"
+            echo "/sys/kernel/hmp/down_threshold $DN"
+            echo "/sys/module/workqueue/parameters/power_efficient $PE"
+            echo "/sys/block/mmcblk0/queue/scheduler $SCHED"
+            if [ "$PROF" = 2 ]; then   # Smooth: quicker, shorter-lived interactive ramp
+              for c in 0 6; do
+                i=/sys/devices/system/cpu/cpu$c/cpufreq/interactive
+                echo "$i/timer_rate 20000"; echo "$i/above_hispeed_delay 20000"; echo "$i/go_hispeed_load 85"
+                echo "$i/min_sample_time 40000"; echo "$i/boostpulse_duration 80000"
+              done
+            fi
+            if [ "$FASTO" = 1 ]; then
+              echo "/proc/sys/vm/vfs_cache_pressure 60"
+              echo "/proc/sys/vm/page-cluster 0"
+              echo "/sys/block/mmcblk0/queue/read_ahead_kb 512"
+              echo "/sys/block/mmcblk0/queue/iostats 0"
+              echo "/proc/sys/vm/dirty_background_ratio 5"
+              echo "/proc/sys/vm/dirty_ratio 15"
+            fi
+            [ -n "$TCP" ] && echo "/proc/sys/net/ipv4/tcp_congestion_control $TCP"
+            [ -n "$SWAP" ] && echo "/proc/sys/vm/swappiness $SWAP"
+            if [ "$USBF" = 1 ]; then   # OTG / ADB link stability
+              echo "/sys/module/usbcore/parameters/autosuspend -1"
+              echo "/sys/module/usbcore/parameters/old_scheme_first Y"
+            fi
+            if [ "$NETB" = 1 ]; then   # network: bigger socket buffers, no slow-start after idle, TFO, MTU probing
+              echo "/proc/sys/net/core/rmem_max 4194304"; echo "/proc/sys/net/core/wmem_max 4194304"
+              echo "/proc/sys/net/ipv4/tcp_rmem 4096 262144 4194304"; echo "/proc/sys/net/ipv4/tcp_wmem 4096 65536 4194304"
+              echo "/proc/sys/net/core/netdev_max_backlog 2000"; echo "/proc/sys/net/ipv4/tcp_slow_start_after_idle 0"
+              echo "/proc/sys/net/ipv4/tcp_fastopen 3"; echo "/proc/sys/net/ipv4/tcp_mtu_probing 1"; echo "/proc/sys/net/ipv4/tcp_no_metrics_save 1"
+            fi
+            return 0
+          }
+          tw_name(){ case $PROF in 2) echo "Smooth and Fast";; 3) echo Battery;; 4) echo Gaming;; *) echo Balanced;; esac; }
+          anim_targets(){ # relative paths (under /system) of boot animations this ROM already has; media/bootanimation.zip always
+            echo "media/bootanimation.zip"
+            locate_sys || return 0
+            for f in bootanimation.zip bootanimation-dark.zip; do
+              [ "$f" != bootanimation.zip ] && [ -f "$SYS/media/$f" ] && echo "media/$f"
+              { [ -f "$SYS/product/media/$f" ] || [ -f "/product/media/$f" ]; } && echo "product/media/$f"
+            done
+          }
+
+          MODE=none
+          if [ "$PROF" = 5 ] && [ "$ANIM" = 2 ] && [ "$USBF" != 1 ] && [ "$NETB" != 1 ] && [ "$BOOTB" != 1 ] && ! has_magisk; then
+            up "- [4/6] Runtime tweaks and boot animation: OFF (your choice)"
+          elif has_magisk; then
+            MODE=magisk
+            up "- [4/6] Module manager found - installing SYSTEMLESS companion module (no /system changes)"
+            rm -rf "$MD/system" "$MD/payload"; rm -f "$MD/disable" "$MD/remove" "$MD/skip_mount" "$MD/service.sh" "$MD/state" "$MD/.report_done" "$MD"/.prev_*
+            mkdir -p "$MD/payload"
+            {
+              echo "id=mahefooz1710"; echo "name=MaheFooZ1710 Kernel Companion"
+              echo "version=$(date +%Y.%m.%d 2>/dev/null || echo 1)"; echo "versionCode=1"
+              echo "author=MaheFooZ1710 TeachAddict"
+              echo "description=Verifies the MaheFooZ1710 kernel after boot (PASS/FAIL log in Download), unlocks the branded boot animation, applies runtime tweaks"
+            } > "$MD/module.prop"
+            cp -f "$MF"/module/post-fs-data.sh "$MF"/module/mfz_verify.sh "$MF"/module/mfz-diag.sh "$MF"/module/mfz-collect.sh "$MF"/module/action.sh "$MD/" 2>/dev/null
+            [ "$PROF" != 5 ] && tw_lines >/dev/null   # sets G (governor) for the expected-state file
+            [ "$PROF" = 5 ] && G=
+            ANIM_V=0; [ "$ANIM" = 1 ] && ANIM_V=1
+            BB_FLAG=0; [ "$BOOTB" = 1 ] && BB_FLAG=1
+            AT=$(anim_targets | sort -u | tr '\n' ' ')
+            {
+              echo "EXP_REL='$KREL'"; echo "EXP_UNAME_V='$KUNAME_V'"
+              if [ "$SEL" = 2 ]; then echo "EXP_SEL=Permissive"; else echo "EXP_SEL=Enforcing"; fi
+              if [ "$PROF" = 5 ]; then echo "EXP_SCHED="; else echo "EXP_SCHED=$SCHED"; fi
+              echo "EXP_GOV=$G"; echo "ANIM_VERIFIED=$ANIM_V"
+              echo "ANIM_TARGETS='$AT'"; echo "BOOT_BOOST=$BB_FLAG"; echo "SOAK=60"
+              echo "INSTALLED='$(date '+%F %R' 2>/dev/null)'"
+            } > "$MD/expected.conf"
+            [ -z "$KREL" ] && up "!  features.conf has no kernel release - verification will report FAIL"
+            echo pending > "$MD/state"
+            if [ "$ANIM" != 2 ]; then cp -f "$MF/anim/bootanimation.zip" "$MD/payload/bootanimation.zip"; fi
+            {
+              echo "#!/system/bin/sh"
+              echo 'MODDIR=${0%/*}'
+              echo '. "$MODDIR/expected.conf"'
+              echo 'until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done'
+              echo 'cut -d. -f1 /proc/uptime > "$MODDIR/.boot_secs"'
+              echo 'LOGD=$MODDIR/logs; mkdir -p "$LOGD/boot_cur"'
+              echo 'mlog(){ echo "$(cut -d. -f1 /proc/uptime)s [$1] $2" >> "$LOGD/supervisor.log"; }'
+              echo 'mlog service "boot completed"'
+              echo 'dmesg 2>/dev/null | head -c 3000000 > "$LOGD/boot_cur/dmesg_boot.txt"'
+              echo 'logcat -b all -d -v threadtime 2>/dev/null | tail -c 3000000 > "$LOGD/boot_cur/logcat_boot.txt"'
+              echo '{ getprop | grep -E "ro\.boottime|sys\.boot|ro\.boot\."; logcat -b events -d 2>/dev/null | grep -E "boot_progress|sf_stop"; } > "$LOGD/boot_cur/boot_timing.txt"'
+              echo 'sleep 5'
+              echo 'for c in 0 6; do [ -f "$MODDIR/.prev_gov$c" ] && cat "$MODDIR/.prev_gov$c" > /sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor 2>/dev/null; done'
+              echo '[ -f "$MODDIR/.prev_ra" ] && cat "$MODDIR/.prev_ra" > /sys/block/mmcblk0/queue/read_ahead_kb 2>/dev/null'
+              echo 'rm -f "$MODDIR"/.prev_gov* "$MODDIR/.prev_ra"'
+              echo 'w(){ [ -e "$1" ] && echo "$2" > "$1"; }'
+              if [ "$PROF" != 5 ]; then
+                tw_lines | while read -r n v; do echo "w $n \"$v\""; done
+                echo "echo \"MaheFooZ1710: tweaks applied ($(tw_name), $SCHED)\" > /dev/kmsg"
+              fi
+              echo 'mlog service "tweak stage done"'
+              echo '( sh "$MODDIR/mfz_verify.sh"; if [ -d /sdcard/Download ] && { [ ! -f "$MODDIR/.report_done" ] || [ "$(cat "$MODDIR/state" 2>/dev/null)" = failed ]; }; then nice -n 10 sh "$MODDIR/mfz-collect.sh" > /dev/null 2>&1 && touch "$MODDIR/.report_done"; fi ) &'
+            } > "$MD/service.sh"
+            ok "companion module installed (logging + verification)" "$MD"
+            if [ "$PROF" != 5 ]; then up "  tweaks: profile $(tw_name), I/O $SCHED, fast-open $FASTO, USB-fix $USBF, net-boost $NETB, boot-boost $BOOTB"; ok "runtime tweaks" "$(tw_name)"; else skip "runtime tweaks" "baseline mode - none applied"; fi
+            if [ "$ANIM" = 1 ]; then
+              up "  boot animation: LOCKED until the kernel passes verification after first boot"; ok "boot animation" "locked until verification PASS"
+            elif [ "$ANIM" = 3 ]; then
+              for t in $AT; do mkdir -p "$MD/system/$(dirname "$t")" && cp -f "$MF/anim/bootanimation.zip" "$MD/system/$t"; done
+              up "  boot animation: installed immediately (no proof, your choice)"; anim_note
+            fi
+            chmod 755 "$MD"/*.sh 2>/dev/null; chmod -R u+rwX,go+rX "$MD" 2>/dev/null
+          elif sys_rw; then
+            MODE=system
+            up "- [4/6] No module manager found - writing into /system (verification log + locked animation need Magisk/KernelSU)"
+            skip "companion module" "no Magisk/KernelSU - verification + early logs need one of them"
+            if [ -f "$INIT/init.spectrum.rc" ]; then up "!  Eureka Spectrum rc found - it may override these governors"; fi
+            rm -f "$INIT/init.mahefooz.rc"
+            if [ "$PROF" != 5 ]; then
+              {
+                echo "# MaheFooZ1710 TeachAddict - generated by installer"
+                if [ "$BOOTB" = 1 ]; then
+                  echo "on early-boot"
+                  echo "    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor performance"
+                  echo "    write /sys/devices/system/cpu/cpu6/cpufreq/scaling_governor performance"
+                  echo "    write /sys/block/mmcblk0/queue/read_ahead_kb 2048"
+                fi
+                echo "on property:sys.boot_completed=1"
+                [ "$BOOTB" = 1 ] && echo "    write /sys/block/mmcblk0/queue/read_ahead_kb 128"
+                tw_lines | while read -r n v; do echo "    write $n \"$v\""; done
+                echo "    write /dev/kmsg \"MaheFooZ1710: tweaks applied ($(tw_name), $SCHED)\""
+              } > "$INIT/init.mahefooz.rc"
+              chmod 644 "$INIT/init.mahefooz.rc"; fixctx "$INIT/init.mahefooz.rc"
+              up "  wrote $INIT/init.mahefooz.rc"; ok "runtime tweaks (init.mahefooz.rc)" "$(tw_name)"
+            fi
+            if [ "$ANIM" = 3 ]; then
+              mkdir -p "$SYS/media"
+              if [ -n "$BD" ]; then mkdir -p "$BD/anim"; : > "$BD/anim/map.txt"; fi
+              for d in "$SYS/media" "$SYS/product/media" /product/media /oem/media; do
+                for f in bootanimation.zip bootanimation-dark.zip; do
+                  [ -f "$d/$f" ] || continue
+                  if [ -n "$BD" ]; then bn=$(echo "$d/$f" | tr '/' '_'); cp -f "$d/$f" "$BD/anim/$bn" && echo "$bn|$d/$f" >> "$BD/anim/map.txt"; fi
+                  if cp -f $MF/anim/bootanimation.zip "$d/$f"; then chmod 644 "$d/$f"; fixctx "$d/$f"; up "  replaced $d/$f"; else up "!  copy to $d/$f failed (no space?)"; fi
+                done
+              done
+              if [ ! -f "$SYS/media/bootanimation.zip" ]; then
+                if cp -f $MF/anim/bootanimation.zip "$SYS/media/bootanimation.zip"; then
+                  chmod 644 "$SYS/media/bootanimation.zip"; fixctx "$SYS/media/bootanimation.zip"; up "  created $SYS/media/bootanimation.zip"
+                  [ -n "$BD" ] && echo "NEW|$SYS/media/bootanimation.zip" >> "$BD/anim/map.txt"
+                else up "!  could not create boot animation"; fi
+              fi
+              anim_note; ok "boot animation replaced in /system (no proof)"
+            elif [ "$ANIM" = 1 ]; then
+              up "  boot animation NOT installed: proof-gated branding needs Magisk/KernelSU (pick 'ON immediately' to install without proof)"
+            fi
+          else
+            up "- [4/6] Runtime tweaks / boot animation skipped: no Magisk/KernelSU and /system is read-only here"
+            skip "module / runtime tweaks / animation" "no Magisk/KernelSU and /system is read-only"
+            up "    (kernel + DTB were still installed - install Magisk or KernelSU, then run this zip again)"
+          fi
+          if [ "$PROF" = 5 ]; then up "- [5/6] Runtime tweaks: none (baseline mode or turned off)"; else up "- [5/6] Runtime tweaks: $MODE"; fi
+          up "- [6/6] Finalizing"
+          sync
+          up ""
+          up "  MaheFooZ1710 kernel installed. First boot can take a minute."
+          up "  Magisk/root: your existing boot ramdisk was kept as-is."
+          if [ "$MODE" = magisk ]; then
+            up "  After the first boot a PASS/FAIL report appears in Download (MaheFooZ1710_KernelCheck_*.txt)"
+            [ "$ANIM" = 1 ] && up "  and, on PASS, the branded boot animation unlocks from the next reboot."
+          fi
+          up "  If any line above starts with '!!', do NOT reboot - run Restore Backup."
+          up ""
+          exit 0
+          MF_INSTALL_SH
+
+      - name: Write installer sources (2/4)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/mf-src"
+          cd "$GITHUB_WORKSPACE/mf-src" || exit 1
+          cat > aroma-config <<'MF_AROMA_CONFIG'
+          ini_set("force_colorspace", "rgba");
+          ini_set("rom_name",    "MaheFooZ1710 Kernel");
+          ini_set("rom_version", "@VER@");
+          ini_set("rom_author",  "MaheFooZ1710 TeachAddict");
+          ini_set("rom_device",  "Samsung Galaxy A20 (SM-A205F)");
+          ini_set("rom_date",    "@DATE@");
+
+          splash(3000, "logo");
+
+          fontresload( "0", "ttf/Roboto-Regular.ttf;", "13" );
+          fontresload( "1", "ttf/Roboto-Regular.ttf;", "16" );
+          theme("mahefooz");
+
+          ini_set("text_next", "Start");
+          ini_set("icon_next", "@next");
+          viewbox(
+          " WELCOME \t\t\t\t\t\t",
+          " <b><#selectbg_g>MaheFooZ1710 Kernel</#></b>\n\n"+
+          " VERSION \t\t: <b><#selectbg_g>@VER@</#></b>\n"+
+          " DEVELOPER \t: <b><#selectbg_g>MaheFooZ1710 TeachAddict</#></b>\n"+
+          " TARGET \t\t: <b><#selectbg_g>Galaxy A20 (SM-A205F)</#></b>\n"+
+          " YOUR DEVICE \t: <b><#selectbg_g>"+sysprop("ro.product.device")+"</#></b>\n\n"+
+          " Smart Install picks safe defaults.\n Custom Install lets you switch every tweak ON or OFF.\n A backup of boot, dtb and dtbo is made first.\n\n\n\tPRESS START TO PROCEED",
+          "@welcome"
+          );
+
+          ini_set("text_next", " ");
+          ini_set("icon_next", "@none");
+          menubox(
+              "MAIN MENU \t\t\t\t\t\t",
+              "MaheFooZ1710 Installer",
+              "@welcome",
+              "menu.prop",
+              "Smart Install",        "Recommended - pick a style, everything else is automatic",  "@install",
+              "Custom Install",       "Choose every tweak: ON or OFF",                           "@customize",
+              "Restore Backup",       "Put back the last saved boot / dtb / dtbo",               "@update",
+              "Remove Tweaks Only",   "Remove boot animation + runtime tweaks, keep the kernel", "@default",
+              "Export Device Info",   "Read-only dump for a boot-logo / charging animation made for this phone", "@info",
+              "Kernel Info",          "What is inside this kernel",                              "@license",
+              "Quit Installer",       "Go back to recovery",                                     "@exit",
+              "Reboot",               "Reboot the device",                                       "@reboot"
+          );
+
+          if (prop("menu.prop","selected")=="1") then
+              ini_set("text_next", "Install Now");
+              ini_set("icon_next", "@installbutton");
+              selectbox(
+                  "SMART INSTALL \t\t\t\t\t\t",
+                  "Choose your style. DTB, SELinux, tweaks and I/O are set for you.",
+                  "@kernel",
+                  "smart.prop",
+                  "Choose a style:", "", 2,
+                    "Baseline + Full Logging - recommended now", " No tweaks, stock limits. Saves a detailed hardware/software report after first boot.", 1,
+                    "Balanced and Stable",  " Daily driver. Stock limits, enforcing SELinux, fast app opening ON.",              0,
+                    "Smooth and Fast Apps", " Stock limits with a higher CPU floor and early big-core ramp-up.",                 0,
+                    "Battery Saver",        " Stock limits, low floor, power-efficient scheduling.",                              0,
+                    "Gaming",               " Stock limits, gaming governor, early big-core migration. No overclock.",            0
+              );
+              ini_set("text_next", "Next");
+              ini_set("icon_next", "@next");
+          endif;
+
+          if (prop("menu.prop","selected")=="2") then
+              ini_set("text_next", "Install Now");
+              ini_set("icon_next", "@installbutton");
+              selectbox(
+                  "CUSTOM INSTALL \t\t\t\t\t\t",
+                  "Pick one option in every group. First option of each group is the recommended one.",
+                  "@personalize",
+                  "customize.prop",
+                  "1) CPU/GPU limits (DTB)", "", 2,
+                    "Stock limits - recommended", " BIG 208-1560 MHz, LITTLE 208-1352 MHz, GPU up to 676 MHz. Cool and stable.", 1,
+                    "Stock limits, high floor",   " BIG 728-1560, LITTLE 839-1352, GPU 676. Snappier, uses more battery.",     0,
+                    "Do not touch DTB",           " Keep the DTB already on the phone (advanced)",                            0,
+                  "2) SELinux", "", 2,
+                    "Enforcing - recommended",    " Needed for banking apps and Play Integrity", 1,
+                    "Permissive",                 " Only if a ROM refuses to boot enforcing",     0,
+                  "3) Runtime profile", "", 2,
+                    "Balanced",        " Interactive governor, stock-like thresholds",   1,
+                    "Smooth and Fast", " Early big-core migration, no power-efficient WQ", 0,
+                    "Battery",         " Smartmax governor, late migration",             0,
+                    "Gaming",          " blu_active governor, early migration",          0,
+                    "OFF",             " No runtime tweaks at all (fast-open, I/O, TCP, swappiness are skipped too)",          0,
+                  "4) Fast app opening", "", 2,
+                    "ON",  " Larger eMMC read-ahead, zram page-cluster 0, keep dentry cache", 1,
+                    "OFF", " Leave VM and I/O values at ROM defaults",                        0,
+                  "5) I/O scheduler", "", 2,
+                    "zen",  " Low latency, good for eMMC", 1,
+                    "bfq",  " Fair, a bit heavier",        0,
+                    "cfq",  " Stock kernel default",       0,
+                  "6) Boot animation", "", 2,
+                    "ON after proof - recommended", " Locked until the kernel passes verification after first boot (needs Magisk/KernelSU)", 1,
+                    "OFF",                          " Keep the ROM boot animation",                                                         0,
+                    "ON immediately (no proof)",    " Install right now, even without Magisk/KernelSU",                                    0,
+                  "7) Backup first", "", 2,
+                    "ON - recommended", " Save boot, dtb, dtbo to internal storage first", 1,
+                    "OFF",              " Skip the backup (risky)",                          0,
+                  "8) Patched DTBO (dm-verity)", "", 2,
+                    "NO - keep current", " Safest when your ROM already boots fine", 1,
+                    "YES",               " Flash the Eureka patched DTBO",          0,
+                  "9) TCP congestion control", "", 2,
+                    "Keep default",  " Kernel default (westwood)",                 1,
+                    "Westwood",      " Good on lossy Wi-Fi / mobile data",         0,
+                    "BBR",           " Only if this kernel has it (else ignored)", 0,
+                  "10) Swappiness (zram)", "", 2,
+                    "Keep default",  " ROM value",                                  1,
+                    "80",            " Balanced",                                   0,
+                    "100",           " zram-friendly, keeps more RAM free",         0,
+                  "11) USB stability (OTG / ADB)", "", 2,
+                    "ON - recommended", " No USB autosuspend, compatible enumeration order",  1,
+                    "OFF",              " Leave USB core parameters alone",                   0,
+                  "12) Network boost", "", 2,
+                    "ON - recommended", " Bigger socket buffers, TCP fast open, MTU probing", 1,
+                    "OFF",              " Leave network sysctls at ROM defaults",             0,
+                  "13) Boot boost", "", 2,
+                    "ON - recommended", " Max CPU + big read-ahead until boot completes",     1,
+                    "OFF",              " Normal boot",                                        0
+              );
+              ini_set("text_next", "Next");
+              ini_set("icon_next", "@next");
+          endif;
+
+          if (prop("menu.prop","selected")=="3") then
+              if confirm("Restore", "Restore the newest MaheFooZ1710 backup from internal storage?", "@alert")=="yes" then
+                  ini_set("text_next", "Exit");
+              else
+                  back("1");
+              endif;
+          endif;
+
+          if (prop("menu.prop","selected")=="4") then
+              if confirm("Remove tweaks", "Remove the MaheFooZ1710 boot animation and runtime tweaks? The kernel stays.", "@alert")=="yes" then
+                  ini_set("text_next", "Exit");
+              else
+                  back("1");
+              endif;
+          endif;
+
+          if (prop("menu.prop","selected")=="5") then
+              if confirm("Export", "Save param + boot ramdisk info to internal storage? Read-only, nothing is changed.", "@alert")=="yes" then
+                  ini_set("text_next", "Exit");
+              else
+                  back("1");
+              endif;
+          endif;
+
+          if (prop("menu.prop","selected")=="6") then
+              textdialog("MaheFooZ1710 Kernel Info", resread("features.txt"), "Close");
+              back("1");
+          endif;
+
+          if (prop("menu.prop","selected")=="7") then
+              if confirm("Exit", "Leave the MaheFooZ1710 installer?", "@alert")=="yes" then
+                  exit("");
+              else
+                  back("1");
+              endif;
+          endif;
+
+          if (prop("menu.prop","selected")=="8") then
+              if confirm("Reboot", "Reboot the device now?", "@alert")=="yes" then
+                  reboot("now");
+              else
+                  back("1");
+              endif;
+          endif;
+
+          ini_set("text_next", "Exit");
+          ini_set("icon_next", "@exit");
+          setvar("retstatus",
+          install(
+          "",
+          "<@center><b>INSTALLING - PLEASE WAIT...</b></@>",
+          "@install",
+          "<@center><b>MAHEFOOZ1710 - DONE!</b></@>"
+          )
+          );
+          textdialog("MaheFooZ1710", resread("finish.txt"), "OK");
+          if confirm("Reboot", "Reboot the device now?", "@alert")=="yes" then
+              reboot("now");
+          else
+              exit("");
+          endif;
+          MF_AROMA_CONFIG
+          cat > updater-script <<'MF_UPDATER_SCRIPT'
+          set_progress(0.05);
+          package_extract_dir("mf", "/tmp/mf");
+          package_extract_dir("kernel", "/tmp/mf/kernel");
+          package_extract_dir("dtb", "/tmp/mf/dtb");
+          package_extract_dir("dtbo", "/tmp/mf/dtbo");
+          package_extract_dir("tools", "/tmp/mf/tools");
+          package_extract_dir("anim", "/tmp/mf/anim");
+          set_perm_recursive(0, 0, 0755, 0755, "/tmp/mf");
+          set_progress(0.2);
+          run_program("/tmp/mf/tools/busybox", "sh", "/tmp/mf/install.sh");
+          set_progress(1.0);
+          MF_UPDATER_SCRIPT
+          cat > anykernel.sh <<'MF_ANYKERNEL_SH'
+          # AnyKernel3 Ramdisk Mod Script - MaheFooZ1710 TeachAddict
+          properties() { '
+          kernel.string=MaheFooZ1710 Kernel by TeachAddict
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          '; } # end properties
+
+          if [ -e /dev/block/platform/13500000.dwmmc0/by-name/BOOT ]; then
+          	block=/dev/block/platform/13500000.dwmmc0/by-name/BOOT;
+          elif [ -e /dev/block/platform/13500000.dwmmc0/by-name/boot ]; then
+          	block=/dev/block/platform/13500000.dwmmc0/by-name/boot;
+          fi
+
+          is_slot_device=0;
+          ramdisk_compression=auto;
+
+          # AK3 abort() override (called by the patched core right before setup_ak): what / why / fix
+          mfz_hook() {
+          	abort() {
+          		MSG="$*"; WHY="Unknown error - see the message above."; FIX="Run Restore Backup, then try again."
+          		TOUCH="Boot partition was NOT changed (failed before flashing)."
+          		case "$MSG" in
+          			*"Invalid partition"*|*"Unable to determine"*)
+          				WHY="Boot partition not found in this recovery."
+          				FIX="Recovery terminal: ls /dev/block/platform/13500000.dwmmc0/by-name | grep -i boot" ;;
+          			*"splitting image failed"*|*"No ramdisk found"*|*"Unpacking ramdisk failed"*)
+          				WHY="Current boot image could not be read (empty/corrupt/unsupported header)."
+          				FIX="Flash your ROM's original boot.img first, then run this zip again." ;;
+          			*"Repacking"*|*"Signing image failed"*)
+          				WHY="magiskboot failed while building the new boot image."
+          				FIX="Try again. If it repeats, copy the recovery log." ;;
+          			*"larger than boot partition"*|*"No repacked image"*)
+          				WHY="New boot image was not created or does not fit the partition."
+          				FIX="Download the zip again and check its sha256." ;;
+          			*"Flashing image failed"*)
+          				WHY="Write error while flashing the boot partition."
+          				FIX="DO NOT REBOOT. Run this zip again and choose Restore Backup."
+          				TOUCH="WARNING: boot partition may be half-written!" ;;
+          		esac
+          		ui_print " ";
+          		ui_print "==============================================";
+          		ui_print "  KERNEL FLASH FAILED - MaheFooZ1710";
+          		ui_print "==============================================";
+          		ui_print "Error : $MSG";
+          		ui_print "Why   : $WHY";
+          		ui_print "Fix   : $FIX";
+          		ui_print "State : $TOUCH";
+          		ui_print "==============================================";
+          		exit 1;
+          	}
+          }
+
+          . tools/ak3-core.sh;
+
+          set_perm_recursive 0 0 755 644 $ramdisk/*;
+          set_perm_recursive 0 0 750 750 $ramdisk/init* $ramdisk/sbin;
+
+          split_boot;
+          if [ -f "$split_img/ramdisk.cpio" ] && [ -x "$bin/magiskboot" ]; then
+          	"$bin/magiskboot" cpio "$split_img/ramdisk.cpio" test >/dev/null 2>&1;
+          	if [ "$?" = 1 ]; then ui_print "  Root: Magisk-patched ramdisk detected - kept as-is"; else ui_print "  Root: stock ramdisk (no Magisk in boot image)"; fi;
+          fi;
+          ui_print "  Writing MaheFooZ1710 kernel image";
+          flash_boot;
+          ## end install
+          MF_ANYKERNEL_SH
+          mkdir -p module
+          cat > module/post-fs-data.sh <<'MF_M1'
+          #!/system/bin/sh
+          # MaheFooZ1710 TeachAddict - earliest userspace hook: snapshot the kernel log before anything can wrap it
+          MODDIR=${0%/*}
+          [ -f "$MODDIR/expected.conf" ] && . "$MODDIR/expected.conf"
+          LOGD=$MODDIR/logs; mkdir -p "$LOGD"
+          mlog(){ echo "$(cut -d. -f1 /proc/uptime 2>/dev/null)s [$1] $2" >> "$LOGD/supervisor.log"; }
+          # rotate boot snapshots: cur -> prev -> prev2
+          rm -rf "$LOGD/boot_prev2"
+          [ -d "$LOGD/boot_prev" ] && mv "$LOGD/boot_prev" "$LOGD/boot_prev2"
+          [ -d "$LOGD/boot_cur" ] && mv "$LOGD/boot_cur" "$LOGD/boot_prev"
+          mkdir -p "$LOGD/boot_cur/prev_boot"
+          SZ=0; [ -f "$LOGD/supervisor.log" ] && SZ=$(wc -c < "$LOGD/supervisor.log")
+          if [ "$SZ" -gt 400000 ]; then tail -c 200000 "$LOGD/supervisor.log" > "$LOGD/s.tmp" && mv "$LOGD/s.tmp" "$LOGD/supervisor.log"; fi
+          mlog postfs "start kernel=$(uname -r)"
+          dmesg 2>/dev/null | head -c 3000000 > "$LOGD/boot_cur/early_dmesg.txt"
+          mlog postfs "early dmesg saved ($(wc -c < "$LOGD/boot_cur/early_dmesg.txt" 2>/dev/null) bytes)"
+          # what happened before this boot: crash records of the previous run
+          for f in /sys/fs/pstore/*; do [ -f "$f" ] && head -c 400000 "$f" > "$LOGD/boot_cur/prev_boot/pstore_$(basename "$f")"; done
+          [ -r /proc/last_kmsg ] && head -c 800000 /proc/last_kmsg > "$LOGD/boot_cur/prev_boot/last_kmsg.txt"
+          { echo "sys.boot.reason=$(getprop sys.boot.reason)"; echo "ro.boot.bootreason=$(getprop ro.boot.bootreason)"; } > "$LOGD/boot_cur/prev_boot/bootreason.txt"
+          # branding overlay is mounted only while the exact kernel this module was installed for is running
+          if [ -n "$EXP_REL" ] && [ "$(uname -r)" = "$EXP_REL" ] && [ "$(uname -v)" = "$EXP_UNAME_V" ]; then
+            rm -f "$MODDIR/skip_mount"; mlog postfs "kernel matches the installed build"
+          else
+            touch "$MODDIR/skip_mount"; mlog postfs "kernel does NOT match the installed build (running $(uname -r)) - overlay disabled"
+          fi
+          # boot boost: performance governor + large read-ahead until boot completes (service.sh restores)
+          if [ "$BOOT_BOOST" = 1 ] && [ "$(uname -r)" = "$EXP_REL" ]; then
+            for c in 0 6; do
+              g=/sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor
+              if [ -w "$g" ]; then cat "$g" > "$MODDIR/.prev_gov$c" 2>/dev/null; echo performance > "$g" 2>/dev/null; fi
+            done
+            ra=/sys/block/mmcblk0/queue/read_ahead_kb
+            if [ -w "$ra" ]; then cat "$ra" > "$MODDIR/.prev_ra" 2>/dev/null; echo 2048 > "$ra" 2>/dev/null; fi
+            mlog postfs "boot boost on"
+          fi
+          exit 0
+          MF_M1
+          mkdir -p module
+          cat > module/mfz_verify.sh <<'MF_M2'
+          #!/system/bin/sh
+          # MaheFooZ1710 TeachAddict - post-boot kernel verification
+          # PASS/FAIL log goes to Download; the branded boot animation is unlocked only after a PASS.
+          MODDIR=${0%/*}
+          [ -f "$MODDIR/expected.conf" ] || exit 0
+          . "$MODDIR/expected.conf"
+          STATE_F="$MODDIR/state"; [ -f "$STATE_F" ] || echo pending > "$STATE_F"
+          STATE=$(cat "$STATE_F" 2>/dev/null)
+          LOGD=$MODDIR/logs; mkdir -p "$LOGD"
+          mlog(){ echo "$(cut -d. -f1 /proc/uptime 2>/dev/null)s [$1] $2" >> "$LOGD/supervisor.log"; }
+          mlog verify "start (state=$STATE)"
+          CRIT='Kernel panic|Unable to handle kernel|BUG: |Internal error: Oops|soft lockup|hung_task: blocked|hard LOCKUP|self-detected stall'
+          crit_count(){ dmesg 2>/dev/null | grep -cE "$CRIT"; }
+          notify(){ cmd notification post -S bigtext -t "MaheFooZ1710 Kernel" mfz_check "$1" >/dev/null 2>&1; }
+          remove_overlay(){ for t in $ANIM_TARGETS; do rm -f "$MODDIR/system/$t"; done; }
+
+          # ---- light re-check on later boots ----
+          if [ "$STATE" = verified ]; then
+            if [ "$(uname -r)" != "$EXP_REL" ] || [ "$(uname -v)" != "$EXP_UNAME_V" ]; then
+              remove_overlay; echo pending > "$STATE_F"
+            fi
+            exit 0
+          fi
+
+          T=/data/local/tmp/mfz_check.$$; : > "$T"; FAILS=0; WARNS=0
+          pass(){ echo "[PASS] $1" >> "$T"; [ -n "$2" ] && echo "       why it matters: $2" >> "$T"; return 0; }
+          warn(){ echo "[WARN] $1" >> "$T"; [ -n "$2" ] && echo "       why it matters: $2" >> "$T"; WARNS=$((WARNS + 1)); return 0; }
+          fail(){ echo "[FAIL] $1" >> "$T"; [ -n "$2" ] && echo "       why it matters: $2" >> "$T"; FAILS=$((FAILS + 1)); return 0; }
+
+          BOOT_SECS=$(cat "$MODDIR/.boot_secs" 2>/dev/null)
+          sleep "${SOAK:-60}"          # soak: a bad kernel usually breaks within the first minute
+
+          # 1) is this really the kernel that was installed?
+          REL=$(uname -r); UV=$(uname -v)
+          if [ "$REL" = "$EXP_REL" ]; then pass "Kernel release matches: $REL" "the running kernel is the MaheFooZ1710 build, not the old one"
+          else fail "Kernel release is '$REL', expected '$EXP_REL'" "a different kernel is running - the flash did not take or was replaced"; fi
+          if [ "$UV" = "$EXP_UNAME_V" ]; then pass "Build stamp matches (uname -v)" "proves it is this exact build, not just the same version name"
+          else fail "Build stamp differs: '$UV'" "same name but another build is running"; fi
+
+          # 2) health of this boot
+          BR="$(getprop sys.boot.reason) $(getprop ro.boot.bootreason)"
+          case "$BR" in
+            *panic*|*watchdog*) fail "Boot reason: $BR" "the previous run ended in a kernel panic/watchdog reset" ;;
+            *) pass "Boot reason is clean: $BR" "no crash/watchdog reset caused this boot" ;;
+          esac
+          C=$(crit_count); C=${C:-0}
+          if [ "$C" -eq 0 ]; then pass "No kernel panic / oops / lockup in dmesg after ${SOAK:-60}s soak" "these messages mean the kernel is faulting"
+          else fail "$C critical kernel message(s) in dmesg" "panic/oops/lockup/hung-task seen - see dmesg lines below"; dmesg 2>/dev/null | grep -E "$CRIT" | tail -5 | sed 's/^/       dmesg: /' >> "$T"; fi
+          W=$(dmesg 2>/dev/null | grep -cE 'WARNING: (CPU|at )|refcount_t:'); W=${W:-0}
+          if [ "$W" -gt 0 ]; then warn "$W kernel WARNING message(s)" "not fatal, but worth a look if something misbehaves"; fi
+          case "$EXP_SEL" in
+            Enforcing|Permissive)
+              CUR=$(getenforce 2>/dev/null)
+              if [ "$CUR" = "$EXP_SEL" ]; then pass "SELinux is $CUR as chosen" "banking apps and Play Integrity need Enforcing"
+              else warn "SELinux is '$CUR', chosen '$EXP_SEL'" "DTB or ROM overrides the mode"; fi ;;
+          esac
+
+          # 3) subsystems (informational: WARN only)
+          [ -d /sys/class/net/wlan0 ] && pass "Wi-Fi interface wlan0 present" "" || warn "wlan0 not found" "Wi-Fi driver may not have loaded"
+          [ -r /sys/class/power_supply/battery/capacity ] && pass "Battery gauge readable ($(cat /sys/class/power_supply/battery/capacity)%)" "" || warn "battery node unreadable" "charging UI and charger IC driver"
+          { [ -d /sys/class/android_usb/android0 ] || [ -d /config/usb_gadget ]; } && pass "USB gadget (ADB/MTP) framework present" "" || warn "no USB gadget framework" "ADB over USB would not work"
+          [ -s /proc/asound/cards ] && pass "Audio card registered" "" || warn "no ALSA card" "audio HAL may be down"
+          grep -qi "touch" /proc/bus/input/devices 2>/dev/null && pass "Touchscreen input device present" "" || warn "no touchscreen input device" "touch driver"
+          SIM=$(getprop gsm.sim.state); BB=$(getprop gsm.version.baseband)
+          if [ -n "$BB" ]; then pass "Baseband reported ($BB), SIM state: ${SIM:-n/a}" ""; else warn "No baseband version" "modem/RIL not up (cellular)"; fi
+          grep -q '\[lz4\]' /sys/block/zram0/comp_algorithm 2>/dev/null && pass "zram uses lz4" "" || warn "zram not on lz4 (or no zram)" "default compressor differs"
+
+          # 4) tweaks applied?
+          if [ -n "$EXP_SCHED" ]; then
+            if grep -q "\[$EXP_SCHED\]" /sys/block/mmcblk0/queue/scheduler 2>/dev/null; then pass "I/O scheduler is $EXP_SCHED" ""
+            else warn "I/O scheduler is not $EXP_SCHED" "another service changed it, or the scheduler is missing"; fi
+          fi
+          if [ -n "$EXP_GOV" ]; then
+            G=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)
+            if [ "$G" = "$EXP_GOV" ]; then pass "CPU governor is $G" ""; else warn "CPU governor is '$G', chosen '$EXP_GOV'" "a power HAL may override it"; fi
+          fi
+          [ -n "$BOOT_SECS" ] && echo "[INFO] Boot completed after about ${BOOT_SECS}s of uptime" >> "$T"
+
+          # 5) verdict
+          if [ "$FAILS" -eq 0 ]; then
+            if [ "$WARNS" -eq 0 ]; then RES=PASS; else RES="PASS (with $WARNS warning(s))"; fi
+          else RES="FAIL ($FAILS critical)"; fi
+
+          # 6) wait for shared storage (first boot after flash: user may not have unlocked yet)
+          i=0; while [ ! -d /sdcard/Android ] && [ "$i" -lt 180 ]; do sleep 5; i=$((i + 1)); done
+          if [ ! -d /sdcard/Download ]; then rm -f "$T"; exit 0; fi   # try again next boot, state stays pending
+
+          LOG="/sdcard/Download/MaheFooZ1710_KernelCheck_$(date +%Y%m%d_%H%M%S 2>/dev/null || echo run).txt"
+          {
+            echo "MaheFooZ1710 TeachAddict(c) - kernel verification"
+            echo "RESULT : $RES"
+            echo "date   : $(date 2>/dev/null)"
+            echo "kernel : $REL"
+            echo "stamp  : $UV"
+            echo "device : $(getprop ro.product.model) / $(getprop ro.build.fingerprint)"
+            echo "uptime : $(cut -d. -f1 /proc/uptime)s   installed: $INSTALLED   soak: ${SOAK:-60}s"
+            echo "------------------------------------------------------------"
+            cat "$T"
+            echo "------------------------------------------------------------"
+            if [ "$FAILS" -eq 0 ]; then
+              if [ "$ANIM_VERIFIED" = 1 ]; then echo "Branded boot animation is unlocked and appears from the next reboot."; fi
+            else
+              echo "Branding stays locked. Fix the FAIL lines (or restore your backup) and reboot to re-verify."
+            fi
+          } > "$LOG" 2>/dev/null
+          rm -f "$T"
+          cp "$LOG" "$LOGD/last_verify.txt" 2>/dev/null
+          mlog verify "result: $RES"
+          ls -1t /sdcard/Download/MaheFooZ1710_KernelCheck_*.txt 2>/dev/null | tail -n +6 | while read -r old; do rm -f "$old"; done
+
+          if [ "$FAILS" -eq 0 ]; then
+            echo verified > "$STATE_F"
+            if [ "$ANIM_VERIFIED" = 1 ] && [ -s "$MODDIR/payload/bootanimation.zip" ]; then
+              for t in $ANIM_TARGETS; do
+                mkdir -p "$MODDIR/system/$(dirname "$t")" && cp -f "$MODDIR/payload/bootanimation.zip" "$MODDIR/system/$t" && chmod 644 "$MODDIR/system/$t"
+              done
+            fi
+            notify "Kernel verified: $RES. Log saved in Download."
+          else
+            echo failed > "$STATE_F"; remove_overlay
+            notify "Kernel verification FAILED. See the log in Download."
+          fi
+          exit 0
+          MF_M2
+
+      - name: Write installer sources (3/4)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/mf-src"
+          cd "$GITHUB_WORKSPACE/mf-src" || exit 1
+          mkdir -p module
+          cat > module/mfz-diag.sh <<'MF_M3'
+          #!/system/bin/sh
+          # MaheFooZ1710 TeachAddict - USB / OTG / charging diagnostic snapshot -> Download
+          OUTD=/sdcard/Download; [ -d "$OUTD" ] || OUTD=/data/local/tmp
+          F="$OUTD/MaheFooZ1710_USB_Charging_diag_$(date +%Y%m%d_%H%M%S 2>/dev/null || echo run).txt"
+          [ -n "$MFZ_DIAG_OUT" ] && F=$MFZ_DIAG_OUT
+          sec(){ echo; echo "=== $1"; }
+          {
+            echo "MaheFooZ1710 USB/OTG/charging diagnostic"; date 2>/dev/null; uname -a
+            echo "fingerprint: $(getprop ro.build.fingerprint)"
+            sec "usb props"; for p in sys.usb.state sys.usb.config persist.sys.usb.config init.svc.adbd sys.usb.controller sys.usb.ffs.ready; do echo "$p = $(getprop $p)"; done
+            sec "usbcore parameters"; for f in /sys/module/usbcore/parameters/*; do echo "$(basename "$f") = $(cat "$f" 2>/dev/null)"; done
+            sec "gadget"; ls /config/usb_gadget/g1 2>/dev/null; cat /config/usb_gadget/g1/UDC 2>/dev/null; ls /sys/class/android_usb/android0 2>/dev/null
+            sec "usb devices (host mode / OTG)"
+            for d in /sys/bus/usb/devices/*; do [ -d "$d" ] || continue
+              echo "$(basename "$d"): $(cat "$d/manufacturer" 2>/dev/null) $(cat "$d/product" 2>/dev/null) speed=$(cat "$d/speed" 2>/dev/null) power/control=$(cat "$d/power/control" 2>/dev/null) runtime=$(cat "$d/power/runtime_status" 2>/dev/null)"; done
+            sec "power supplies"
+            for d in /sys/class/power_supply/*; do [ -d "$d" ] || continue; echo "-- $(basename "$d")"
+              for k in type online present status health capacity current_now voltage_now input_current_limit current_max voltage_max temp usb_type; do [ -r "$d/$k" ] && echo "   $k = $(cat "$d/$k" 2>/dev/null)"; done; done
+            sec "dual role / type-c / samsung sec class"
+            for d in /sys/class/dual_role_usb/* /sys/class/typec/*; do [ -e "$d" ] || continue; echo "-- $d"; for k in "$d"/*; do [ -f "$k" ] && echo "   $(basename "$k") = $(cat "$k" 2>/dev/null | head -c 120)"; done; done
+            for d in /sys/class/sec/*; do case "$(basename "$d")" in *otg*|*usb*|*ccic*|*muic*|*switch*|*pdic*|*battery*) echo "sec: $(basename "$d")";; esac; done
+            sec "dmesg (usb/otg/charger related, last 400)"
+            dmesg 2>/dev/null | grep -iE 'usb|dwc3|xhci|muic|ccic|s2mu|otg|vbus|typec|pdic|charger|battery|gadget|adb' | tail -400
+            sec "logcat (adbd / usb, last 200)"
+            logcat -d 2>/dev/null | grep -iE 'adbd|UsbDeviceManager|UsbPortManager|UsbHostManager' | tail -200
+          } > "$F" 2>&1
+          [ -z "$MFZ_DIAG_OUT" ] && echo "Saved: $F"
+          MF_M3
+          mkdir -p module
+          cat > module/action.sh <<'MF_M4'
+          #!/system/bin/sh
+          # Magisk/KernelSU "Action" button: build the full device report now (Download/MaheFooZ1710_Report_*)
+          nice -n 10 sh "${0%/*}/mfz-collect.sh"
+          MF_M4
+          mkdir -p module
+          cat > module/mfz-collect.sh <<'MF_M5'
+          #!/system/bin/sh
+          # MaheFooZ1710 TeachAddict - full hardware/software report collector (read-only, redacts serial/IMEI/MAC)
+          # usage: sh mfz-collect.sh [output_dir]
+          MODDIR=${0%/*}
+          TS=$(date +%Y%m%d_%H%M%S 2>/dev/null || echo run)
+          OUT=${1:-}
+          if [ -z "$OUT" ]; then
+            B=/sdcard/Download; [ -d "$B" ] || B=/data/local/tmp
+            OUT=$B/MaheFooZ1710_Report_$TS
+          fi
+          P=$OUT/parts; X=$OUT/extras; mkdir -p "$P" "$X" || exit 1
+          LOGD=$MODDIR/logs; [ -d "$LOGD" ] || LOGD=/data/adb/modules/mahefooz1710/logs
+          T(){ s=$1; shift; if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; else "$@"; fi; }
+          cap(){ n=$1; shift; { T 30 "$@"; } > "$P/$n" 2>&1; }                       # save one command's output
+          cats(){ n=$1; shift; { for f in "$@"; do [ -r "$f" ] && { echo "--- $f"; head -c 300000 "$f" 2>&1; echo; }; done; } > "$P/$n" 2>&1; }
+          kv(){ for f in "$@"; do [ -f "$f" ] && [ -r "$f" ] && echo "$f = $(head -c 400 "$f" 2>/dev/null | tr '\n' ' ')"; done; }
+
+          # ---------- 01 identity / kernel ----------
+          { echo "date: $(date 2>/dev/null)"; uname -a; echo; cat /proc/version; echo; echo "cmdline:"; cat /proc/cmdline; echo; echo "id: $(id 2>/dev/null)"; echo "selinux: $(getenforce 2>/dev/null)"; echo "uptime: $(cat /proc/uptime)"; echo; getprop; } > "$P/01_identity.txt" 2>&1
+          if [ -r /proc/config.gz ]; then cp /proc/config.gz "$X/config.gz" 2>/dev/null; { zcat /proc/config.gz 2>/dev/null || gzip -dc /proc/config.gz 2>/dev/null; } > "$P/02_kernel_config.txt"; else echo "no /proc/config.gz (kernel built without IKCONFIG_PROC)" > "$P/02_kernel_config.txt"; fi
+          # ---------- 03 cpu ----------
+          { cat /proc/cpuinfo; echo; for c in /sys/devices/system/cpu/cpu[0-9]*; do echo "== $(basename "$c") online=$(cat "$c/online" 2>/dev/null)"
+              kv "$c"/cpufreq/scaling_governor "$c"/cpufreq/scaling_min_freq "$c"/cpufreq/scaling_max_freq "$c"/cpufreq/scaling_cur_freq "$c"/cpufreq/scaling_available_governors "$c"/cpufreq/scaling_available_frequencies "$c"/cpufreq/cpuinfo_min_freq "$c"/cpufreq/cpuinfo_max_freq "$c"/cpufreq/affected_cpus "$c"/cpufreq/related_cpus "$c"/cpufreq/stats/total_trans
+              [ -r "$c/cpufreq/stats/time_in_state" ] && { echo "time_in_state:"; cat "$c/cpufreq/stats/time_in_state"; }
+              for g in "$c"/cpufreq/interactive "$c"/cpufreq/smartmax "$c"/cpufreq/blu_active "$c"/cpufreq/schedutil; do [ -d "$g" ] && { echo "governor tunables $g:"; kv "$g"/*; }; done
+              for s in "$c"/cpuidle/state*; do [ -d "$s" ] && echo "  idle $(basename "$s"): $(cat "$s/name" 2>/dev/null) lat=$(cat "$s/latency" 2>/dev/null) res=$(cat "$s/residency" 2>/dev/null) usage=$(cat "$s/usage" 2>/dev/null) time=$(cat "$s/time" 2>/dev/null)"; done; done
+            echo; echo "== hmp / sched"; kv /sys/kernel/hmp/*; kv /proc/sys/kernel/sched_* ; cat /proc/schedstat 2>/dev/null | head -20; head -c 60000 /proc/sched_debug 2>/dev/null; } > "$P/03_cpu.txt" 2>&1
+          # ---------- 04 memory ----------
+          { cat /proc/meminfo; echo; echo "== zoneinfo (head)"; head -c 30000 /proc/zoneinfo; echo; cat /proc/buddyinfo; echo; cat /proc/swaps; echo "== vmstat"; cat /proc/vmstat; echo "== slabinfo top"; head -60 /proc/slabinfo 2>/dev/null
+            echo "== zram"; for z in /sys/block/zram*; do [ -d "$z" ] && { echo "$z"; kv "$z"/disksize "$z"/comp_algorithm "$z"/max_comp_streams "$z"/mm_stat "$z"/orig_data_size "$z"/compr_data_size "$z"/mem_used_total; }; done
+            echo "== vm sysctl"; kv /proc/sys/vm/*; echo "== lmk props"; getprop | grep -iE "lmk|zram|swap|ro.config.low_ram"; } > "$P/04_memory.txt" 2>&1
+          # ---------- 05 gpu / devfreq / bus ----------
+          { for d in /sys/class/devfreq/*; do [ -d "$d" ] && { echo "== $d"; kv "$d"/governor "$d"/available_governors "$d"/available_frequencies "$d"/cur_freq "$d"/min_freq "$d"/max_freq "$d"/polling_interval; [ -r "$d/trans_stat" ] && head -c 3000 "$d/trans_stat"; }; done
+            for d in /sys/devices/platform/*mali* /sys/devices/platform/*gpu* /sys/kernel/gpu; do [ -d "$d" ] && { echo "== $d"; ls "$d" | head -60; kv "$d"/*; }; done; } > "$P/05_gpu_devfreq.txt" 2>&1
+          # ---------- 06 thermal / 07 power ----------
+          { for z in /sys/class/thermal/thermal_zone*; do echo "$(basename "$z"): $(cat "$z/type" 2>/dev/null) temp=$(cat "$z/temp" 2>/dev/null) policy=$(cat "$z/policy" 2>/dev/null)"; done
+            for z in /sys/class/thermal/cooling_device*; do echo "$(basename "$z"): $(cat "$z/type" 2>/dev/null) cur=$(cat "$z/cur_state" 2>/dev/null) max=$(cat "$z/max_state" 2>/dev/null)"; done; } > "$P/06_thermal.txt" 2>&1
+          { for d in /sys/class/power_supply/*; do [ -d "$d" ] || continue; echo "== $(basename "$d")"; for k in uevent type online present status health capacity current_now voltage_now input_current_limit current_max voltage_max temp usb_type charge_type; do [ -r "$d/$k" ] && echo "   $k = $(head -c 600 "$d/$k" 2>/dev/null | tr '\n' ' ')"; done; done; echo; T 20 dumpsys battery; echo; cat /sys/kernel/debug/wakeup_sources 2>/dev/null | head -60; cat /proc/wakelocks 2>/dev/null | head -30; } > "$P/07_power_battery.txt" 2>&1
+          # ---------- 08 storage ----------
+          { cat /proc/mounts; echo; df -h 2>/dev/null; echo; cat /proc/partitions; echo; cat /proc/filesystems; echo; ls -l /dev/block/platform/*/by-name 2>/dev/null
+            echo "== mmc / block queues"; for b in /sys/block/mmcblk0 /sys/block/mmcblk1 /sys/block/dm-0; do [ -d "$b" ] && { echo "$b"; kv "$b"/queue/scheduler "$b"/queue/read_ahead_kb "$b"/queue/nr_requests "$b"/queue/rotational "$b"/queue/iostats "$b"/queue/add_random "$b"/size "$b"/stat "$b"/device/name "$b"/device/manfid "$b"/device/oemid "$b"/device/date "$b"/device/fwrev "$b"/device/hwrev "$b"/device/life_time "$b"/device/pre_eol_info "$b"/device/rev; }; done
+            cat /sys/kernel/debug/mmc0/ext_csd 2>/dev/null | head -c 2000; echo "== f2fs"; for f in /sys/fs/f2fs/*; do [ -d "$f" ] && { echo "$f"; kv "$f"/lifetime_write_kbytes "$f"/dirty_segments "$f"/free_segments "$f"/gc_urgent "$f"/ipu_policy "$f"/discard_granularity "$f"/reserved_blocks; }; done; } > "$P/08_storage.txt" 2>&1
+          # ---------- 09 input / audio / display ----------
+          { cat /proc/bus/input/devices; echo; echo "== asound"; cat /proc/asound/cards /proc/asound/devices /proc/asound/pcm /proc/asound/version 2>/dev/null; echo; getprop | grep -iE "audio|media|codec|vendor.sec.audio"; echo; T 20 dumpsys media.audio_flinger 2>/dev/null | head -150; T 20 dumpsys audio 2>/dev/null | head -120
+            echo "== display"; T 20 wm size 2>/dev/null; T 20 wm density 2>/dev/null; T 20 dumpsys display 2>/dev/null | head -80; ls /sys/class/graphics /sys/class/backlight 2>/dev/null; kv /sys/class/backlight/*/brightness /sys/class/backlight/*/max_brightness; echo "== camera"; T 20 dumpsys media.camera 2>/dev/null | head -60; } > "$P/09_input_audio_display.txt" 2>&1
+          # ---------- 10 connectivity ----------
+          { ip -d link 2>&1 | head -150; echo; ip addr 2>&1 | grep -vE "link/ether|brd"; echo; ip route 2>&1; echo; cat /proc/net/dev; cat /proc/net/wireless 2>/dev/null
+            echo "== tcp sysctl"; kv /proc/sys/net/ipv4/tcp_* /proc/sys/net/core/*; echo "== congestion"; cat /proc/sys/net/ipv4/tcp_available_congestion_control /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null
+            echo "== props"; getprop | grep -iE "ril|gsm|wifi|wlan|bt\.|bluetooth|radio|telephony|rmnet|sim"; echo "== ieee80211 / bluetooth"; ls /sys/class/ieee80211 /sys/class/bluetooth 2>/dev/null
+            echo "== T 20 dumpsys wifi"; T 20 dumpsys wifi 2>/dev/null | head -250; echo "== bluetooth"; T 20 dumpsys bluetooth_manager 2>/dev/null | head -200; echo "== telephony"; T 20 dumpsys telephony.registry 2>/dev/null | head -150; echo "== connectivity"; T 20 dumpsys connectivity 2>/dev/null | head -150
+            echo "== dmesg wifi/bt/modem"; dmesg 2>/dev/null | grep -iE "bcm|dhd|wlan|wifi|firmware|bluetooth|btusb|hci|modem|rmnet|ril|shannon|cp_|mif" | tail -300; } > "$P/10_connectivity.txt" 2>&1
+          # ---------- 11 usb / otg / charger ----------
+          MFZ_DIAG_OUT="$P/11_usb_otg_charger.txt" sh "$MODDIR/mfz-diag.sh" >/dev/null 2>&1
+          # ---------- 12 boot timing / bootloader state ----------
+          { echo "uptime now: $(cut -d. -f1 /proc/uptime)s"; getprop | grep -E "ro\.boottime|sys\.boot|ro\.boot\.|ro\.bootloader|ro\.boot_|persist\.sys\.boot"; echo; echo "== kernel/init milestones (dmesg)"; dmesg 2>/dev/null | grep -E "init: (init first stage|Starting second stage|starting service '(zygote|surfaceflinger|vold|servicemanager|hwservicemanager|vendor\.)|Service '.*' .* exited)|Freeing unused kernel|Run /init|Mounted|EXT4-fs|F2FS-fs" | head -250
+            echo; echo "== boot_progress events"; logcat -b events -d 2>/dev/null | grep -E "boot_progress|sf_stop|wm_boot|am_" | grep -E "boot_progress|sf_stop" | head -40
+            echo; echo "== early boot snapshots (module)"; ls -l "$LOGD" "$LOGD"/boot_* 2>/dev/null | head -60; echo; echo "== supervisor log (tail)"; tail -120 "$LOGD/supervisor.log" 2>/dev/null; } > "$P/12_boot_timing.txt" 2>&1
+          # ---------- 13 kernel + android logs ----------
+          dmesg > "$P/13_dmesg_full.txt" 2>&1
+          { logcat -b all -d -v threadtime 2>&1 | tail -c 6000000; } > "$P/14_logcat.txt" 2>&1
+          # ---------- 15 selinux ----------
+          { echo "mode: $(getenforce 2>/dev/null)"; echo "avc denials in logcat: $(grep -c 'avc: *denied' "$P/14_logcat.txt")  in dmesg: $(grep -c 'avc: *denied' "$P/13_dmesg_full.txt")"; grep -h 'avc: *denied' "$P/14_logcat.txt" "$P/13_dmesg_full.txt" | sed 's/^.*avc:/avc:/' | sort | uniq -c | sort -rn | head -120; } > "$P/15_selinux.txt" 2>&1
+          # ---------- 16 hal / vintf / fstab / build ----------
+          { T 20 lshal 2>&1 | head -200; echo; service list 2>&1 | head -200; } > "$P/16_hal_services.txt" 2>&1
+          cats 17_vintf_fstab.txt /vendor/etc/vintf/manifest.xml /system/etc/vintf/manifest.xml /system/etc/vintf/compatibility_matrix.device.xml /vendor/etc/vintf/compatibility_matrix.device.xml /vendor/etc/fstab.* /system/etc/fstab* /vendor/etc/fstab* /odm/etc/fstab*
+          cats 18_build_props.txt /system/build.prop /vendor/build.prop /product/build.prop /odm/build.prop /vendor/default.prop /default.prop
+          { ls -l /system/etc/init /vendor/etc/init /product/etc/init 2>/dev/null | head -250; } > "$P/18b_init_rc_list.txt" 2>&1
+          # ---------- 19 samsung / kernel interfaces ----------
+          { ls /sys/class/sec 2>/dev/null; echo; cat /proc/devices /proc/misc /proc/iomem /proc/ioports /proc/interrupts 2>/dev/null | head -c 200000; echo "== modules"; cat /proc/modules 2>/dev/null; echo "== reset reason / last kmsg"; cat /proc/reset_reason 2>/dev/null; head -c 300000 /proc/last_kmsg 2>/dev/null; } > "$P/19_samsung_kernel_if.txt" 2>&1
+          # ---------- 20 packages (third party only) / crash records ----------
+          { T 20 pm list packages -3 2>/dev/null; echo; echo "system package count: $(T 20 pm list packages -s 2>/dev/null | wc -l)"; } > "$P/20_packages.txt" 2>&1
+          { ls -l /data/tombstones /data/anr /data/system/dropbox 2>/dev/null | head -80; echo; logcat -b crash -d 2>/dev/null | tail -200; echo; for f in /sys/fs/pstore/*; do [ -f "$f" ] && { echo "--- $f"; head -c 200000 "$f"; }; done; } > "$P/21_crashes_pstore.txt" 2>&1
+          # ---------- 22 device tree / misc T 20 dumpsys ----------
+          { cat /proc/device-tree/model /proc/device-tree/compatible 2>/dev/null | tr '\0' '\n'; echo; echo "chosen/bootargs:"; cat /proc/device-tree/chosen/bootargs 2>/dev/null | tr '\0' '\n'; echo; ls /proc/device-tree 2>/dev/null | head -80; } > "$P/22_device_tree.txt" 2>&1
+          for n in dtb dtbo; do for d in /dev/block/platform/*/by-name; do [ -e "$d/$n" ] && dd if="$d/$n" of="$X/$n.img" bs=4096 2>/dev/null; done; done
+          { echo "== thermalservice"; T 20 dumpsys thermalservice 2>/dev/null | head -80; echo "== power"; T 20 dumpsys power 2>/dev/null | head -100; echo "== usb"; T 20 dumpsys usb 2>/dev/null | head -80; echo "== deviceidle"; T 20 dumpsys deviceidle 2>/dev/null | head -60; echo "== top"; top -b -n 1 2>/dev/null | head -40; echo "== loadavg"; cat /proc/loadavg; } > "$P/23_dumpsys_misc.txt" 2>&1
+          for d in "$LOGD"/boot_cur "$LOGD"/boot_prev "$LOGD"/boot_prev2; do [ -d "$d" ] && cp -r "$d" "$X/$(basename "$d")" 2>/dev/null; done
+          cp "$LOGD"/supervisor.log "$LOGD"/last_verify.txt "$X/" 2>/dev/null
+          for f in /data/adb/mahefooz1710-logs/install_*.log; do [ -f "$f" ] && cp "$f" "$X/" 2>/dev/null; done
+
+          # ---------- redact serials / IMEI / MAC ----------
+          redact(){ sed -i -E \
+            -e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g' \
+            -e 's/(^|[^0-9])[0-9]{15}([^0-9]|$)/\1<redacted>\2/g' \
+            -e '/serial|imei|meid|iccid|imsi|android_id|phonenumber|line1number|bt_addr|bluetooth_address|wifi.*mac/I s/\]: \[.*\]/]: [<redacted>]/' \
+            -e 's/((androidboot\.)?serialno|androidboot\.em\.did)=[^ ]+/\1=<redacted>/g' "$1" 2>/dev/null; }
+          for f in "$P"/*; do [ -f "$f" ] && redact "$f"; done
+          find "$X" -type f \( -name '*.txt' -o -name '*.log' \) 2>/dev/null | while read -r f; do redact "$f"; done
+
+          # ---------- merged SUMMARY ----------
+          S=$OUT/SUMMARY.txt
+          cnt(){ c=$(grep -cE "$2" "$1" 2>/dev/null); echo "${c:-0}"; }
+          CRIT='Kernel panic|Unable to handle kernel|BUG: |Internal error: Oops|soft lockup|hung_task: blocked|hard LOCKUP|self-detected stall'
+          {
+            echo "MaheFooZ1710 TeachAddict(c) - FULL REPORT  $(date 2>/dev/null)"
+            echo "model : $(getprop ro.product.model)   device: $(getprop ro.product.device)   board: $(getprop ro.board.platform)/$(getprop ro.hardware)"
+            echo "rom   : $(getprop ro.build.fingerprint)"
+            echo "kernel: $(uname -r)   $(uname -v)"
+            echo "boot  : verifiedbootstate=$(getprop ro.boot.verifiedbootstate) flash.locked=$(getprop ro.boot.flash.locked) warranty_bit=$(getprop ro.boot.warranty_bit) bootloader=$(getprop ro.bootloader)"
+            echo "uptime: $(cut -d. -f1 /proc/uptime)s   selinux: $(getenforce 2>/dev/null)"
+            echo
+            echo "================ MERGED PASS / FAIL ================"
+            IL=$(ls -1t /data/adb/mahefooz1710-logs/install_*.log 2>/dev/null | head -1)
+            if [ -n "$IL" ]; then echo "[INSTALLER] $(basename "$IL")"; sed -n '/RESULT TABLE/,$p' "$IL" | head -40; else echo "[INSTALLER] no installer log found (flash with the MaheFooZ1710 zip to create one)"; fi
+            echo
+            if [ -s "$LOGD/last_verify.txt" ]; then echo "[VERIFY] $(grep -m1 RESULT "$LOGD/last_verify.txt")"; grep -E "^\[(FAIL|WARN)\]" "$LOGD/last_verify.txt" | head -30; else echo "[VERIFY] no verification result yet (reboot once, wait ~2 min)"; fi
+            echo
+            echo "[KERNEL] critical dmesg lines: $(cnt "$P/13_dmesg_full.txt" "$CRIT")   WARNING lines: $(cnt "$P/13_dmesg_full.txt" 'WARNING: (CPU|at )')"
+            echo "[SELINUX] denials: logcat=$(cnt "$P/14_logcat.txt" 'avc: *denied') dmesg=$(cnt "$P/13_dmesg_full.txt" 'avc: *denied')"
+            echo "[CRASH] tombstones: $(ls /data/tombstones 2>/dev/null | wc -l)   pstore files: $(ls /sys/fs/pstore 2>/dev/null | wc -l)   fatal exceptions in logcat: $(cnt "$P/14_logcat.txt" 'FATAL EXCEPTION')"
+            [ -d /sys/class/net/wlan0 ] && echo "[WIFI] PASS wlan0 present" || echo "[WIFI] FAIL/WARN wlan0 missing"
+            [ -n "$(getprop gsm.version.baseband)" ] && echo "[CELLULAR] PASS baseband $(getprop gsm.version.baseband) sim=$(getprop gsm.sim.state)" || echo "[CELLULAR] FAIL/WARN no baseband"
+            [ -s /proc/asound/cards ] && echo "[AUDIO] PASS sound card present" || echo "[AUDIO] FAIL/WARN no sound card"
+            [ -r /sys/class/power_supply/battery/capacity ] && echo "[BATTERY] PASS $(cat /sys/class/power_supply/battery/capacity)% temp=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)" || echo "[BATTERY] FAIL/WARN no battery node"
+            echo "[THERMAL] hottest zone: $(for z in /sys/class/thermal/thermal_zone*/temp; do cat "$z" 2>/dev/null; done | sort -n | tail -1)"
+            echo "[MEMORY] $(grep -E 'MemTotal|MemAvailable|SwapTotal|SwapFree' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+            echo "[BOOT] uptime when this report ran: $(cut -d. -f1 /proc/uptime)s - see parts/12_boot_timing.txt for the init milestones"
+            echo
+            echo "================ FILES ================"
+            echo "SUMMARY.txt (this) | FULL_LOG.txt (all parts joined) | parts/ (per-topic text) | extras/ (config.gz, dtb/dtbo partition images, early boot logs, installer logs)"
+            echo "Send: SUMMARY.txt + FULL_LOG.txt + the .tar.gz next to this folder."
+          } > "$S" 2>&1
+          redact "$S"
+          for f in "$P"/*; do echo; echo "##################### $(basename "$f")"; head -c 1500000 "$f"; done > "$OUT/FULL_LOG.txt" 2>&1
+          ( cd "$OUT/.." && tar -czf "$OUT.tar.gz" "$(basename "$OUT")" ) 2>/dev/null
+          # keep the 3 newest reports
+          for old in $(ls -1dt "$(dirname "$OUT")"/MaheFooZ1710_Report_*/ 2>/dev/null | tail -n +4); do rm -rf "$old" "${old%/}.tar.gz"; done
+          echo "REPORT: $OUT"
+          MF_M5
+          cat > mfz-pc-collect.sh <<'MF_PC'
+          #!/usr/bin/env bash
+          # MaheFooZ1710 TeachAddict - pull a full device report over ADB from your PC (root optional)
+          # usage: ./mfz-pc-collect.sh [output_dir] [--bugreport]     (keep mfz-collect.sh and mfz-diag.sh next to this file)
+          set -u
+          command -v adb >/dev/null || { echo "adb not found: sudo apt install adb"; exit 1; }
+          adb start-server >/dev/null 2>&1
+          echo "waiting for the phone (USB debugging on, authorize this PC)..."; adb wait-for-device
+          TS=$(date +%Y%m%d_%H%M%S); OUT=${1:-$HOME/MaheFooZ1710_pc_report_$TS}; mkdir -p "$OUT"
+          HERE=$(cd "$(dirname "$0")" && pwd)
+          [ -f "$HERE/mfz-collect.sh" ] || { echo "mfz-collect.sh must be next to this script"; exit 1; }
+          adb push "$HERE/mfz-collect.sh" /data/local/tmp/mfz-collect.sh >/dev/null
+          [ -f "$HERE/mfz-diag.sh" ] && adb push "$HERE/mfz-diag.sh" /data/local/tmp/mfz-diag.sh >/dev/null
+          if adb shell 'su -c id' 2>/dev/null | grep -q 'uid=0'; then RUN="su -c"; echo "root over adb: full report"; else RUN="sh -c"; echo "no root over adb: partial report (what the shell user can read)"; fi
+          adb shell "$RUN 'sh /data/local/tmp/mfz-collect.sh /data/local/tmp/mfz_report'"
+          adb pull /data/local/tmp/mfz_report "$OUT/" >/dev/null
+          adb pull /data/local/tmp/mfz_report.tar.gz "$OUT/" >/dev/null 2>&1
+          adb logcat -b all -d -v threadtime > "$OUT/pc_logcat.txt" 2>&1
+          adb shell dmesg > "$OUT/pc_dmesg.txt" 2>&1
+          [ "${2:-}" = "--bugreport" ] && adb bugreport "$OUT/bugreport.zip"
+          echo "Saved in: $OUT   (send SUMMARY.txt + FULL_LOG.txt, or the .tar.gz)"
+          MF_PC
+          cat > noaroma-update-binary <<'MF_NOAROMA_SH'
+          #!/sbin/sh
+          # MaheFooZ1710 TeachAddict - no-AROMA installer (for recoveries where AROMA does not run)
+          # Settings: optional /sdcard/MaheFooZ1710/options.conf, otherwise the Smart "Balanced and Stable" preset.
+          OUTFD=$2; ZIPFILE=$3
+          ui(){ echo "ui_print $1" >> /proc/self/fd/$OUTFD; echo "ui_print" >> /proc/self/fd/$OUTFD; }
+          W=/tmp/mfz; rm -rf $W /tmp/mf /tmp/aroma; mkdir -p $W /tmp/mf /tmp/aroma
+          UZ=unzip; command -v unzip >/dev/null 2>&1 || UZ="busybox unzip"
+          $UZ -o "$ZIPFILE" 'mf/*' 'kernel/*' 'dtb/*' 'dtbo/*' 'tools/*' 'anim/*' -d $W >/dev/null 2>&1 || { ui "!! Could not unpack the zip (no unzip in this recovery?)"; exit 1; }
+          cp -r $W/kernel $W/dtb $W/dtbo $W/tools $W/anim /tmp/mf/ && cp -r $W/mf/* /tmp/mf/ || { ui "!! Unpack failed"; exit 1; }
+          chmod -R 755 /tmp/mf
+          mount /data 2>/dev/null
+          CF=
+          for d in /sdcard /data/media/0; do [ -f "$d/MaheFooZ1710/options.conf" ] && CF="$d/MaheFooZ1710/options.conf" && break; done
+          cv(){ [ -n "$CF" ] && grep -m1 "^$1=" "$CF" 2>/dev/null | cut -d= -f2- | tr -cd 'A-Za-z0-9._-'; }
+          case "$(cv ACTION)" in
+            restore) printf 'selected=3\n' > /tmp/aroma/menu.prop;;
+            untweak) printf 'selected=4\n' > /tmp/aroma/menu.prop;;
+            export)  printf 'selected=5\n' > /tmp/aroma/menu.prop;;
+            *)
+              if [ "$(cv MODE)" = custom ]; then
+                printf 'selected=2\n' > /tmp/aroma/menu.prop
+                i=0; for k in DTB SELINUX PROFILE FAST IOSCHED ANIM BACKUP DTBO TCP MEM USB NET BOOT; do
+                  i=$((i + 1)); v=$(cv $k); [ -n "$v" ] && echo "selected.$i=$v" >> /tmp/aroma/customize.prop
+                done
+              else
+                printf 'selected=1\n' > /tmp/aroma/menu.prop
+                echo "selected.1=$(cv PRESET)" > /tmp/aroma/smart.prop
+              fi;;
+          esac
+          ui "MaheFooZ1710 - no-AROMA mode ${CF:+(options.conf found)}"
+          rm -f /tmp/mf.rc
+          ( MF=/tmp/mf AP=/tmp/aroma sh /tmp/mf/install.sh 2>&1; echo $? > /tmp/mf.rc ) | while IFS= read -r l; do echo "$l" >> /proc/self/fd/$OUTFD; done
+          RC=$(cat /tmp/mf.rc 2>/dev/null); exit ${RC:-1}
+          MF_NOAROMA_SH
+          cat > HARDWARE_SAFETY.txt <<'MF_HW_TXT'
+          MaheFooZ1710 - HARDWARE SAFETY LIST  (Samsung Galaxy A20 / SM-A205F)
+          ====================================================================
+          Ye cheezein is kernel/workflow/installer me JAAN-BOOJH KAR NAHI hain,
+          kyunki inse hardware kharab ho sakta hai ya phone brick ho sakta hai.
+
+          [CHARGING / BATTERY]
+           1. Charge current (FCC / input current) stock se zyada, float voltage badhana.
+           2. JEITA / step-charging / OVP / OCP protection band ya loose karna.
+           3. Fuel-gauge / battery profile edit karke "capacity badhana".
+           4. Charger-IC ke input-suspend / ship-mode ko galat chalana.
+
+          [THERMAL]
+           5. Thermal engine band karna ya trip points badhana.
+
+          [CPU / GPU / RAM]
+           6. CPU/GPU overclock ya overvolt (OPP table ke bahar). Installer sirf STOCK
+              frequency limits wale DTB deta hai.
+           7. DDR / bus overclock ya undervolt bina test.
+
+          [STORAGE]
+           8. eMMC CRC check off, timing/voltage change, fsync ya write-barrier off.
+
+          [DISPLAY / CAMERA]
+           9. Panel refresh overclock, backlight PWM/limits change; camera ISP clock mod.
+
+          [BOOT / PARTITION]
+          10. Galat DTB ya kernel flash karna, partition table/bootargs hacks: hard brick.
+          11. Hardware watchdog band karna.
+
+          [SOFTWARE - hardware nahi, par phone todte hain]
+          12. Saare wakelocks block / kill-all tweaks: modem aur sensors toot sakte hain.
+
+          Hamesha: flash se pehle boot partition ka backup rakho (installer khud banata hai).
+          MF_HW_TXT
+
+      - name: Write installer sources (4/4)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/mf-src"
+          cd "$GITHUB_WORKSPACE/mf-src" || exit 1
+          cat > brand.py <<'MF_BRAND_PY'
+          #!/usr/bin/env python3
+          # MaheFooZ1710 TeachAddict - branding generator: AROMA logo/bg + simplified-3D boot animation
+          import os, sys, math, zipfile
+          from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageChops
+
+          W, H = 720, 1560
+          ACC, ACC2 = (0, 229, 255), (255, 0, 140)
+          FB = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+          FR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          TITLE, SUB, TAG = "MaheFooZ1710", "TeachAddict\u00a9", "SM-A205F  \u2022  KERNEL"
+          out = sys.argv[1]; os.makedirs(out, exist_ok=True)
+          KREL = sys.argv[2] if len(sys.argv) > 2 else ""
+          BUILT = sys.argv[3] if len(sys.argv) > 3 else ""
+
+          def fit(txt, path, maxw, start=120):
+              d = ImageDraw.Draw(Image.new("L", (4, 4)))
+              for s in range(start, 20, -2):
+                  f = ImageFont.truetype(path, s)
+                  if d.textlength(txt, font=f) <= maxw: return f
+              return ImageFont.truetype(path, 20)
+
+          F_T, F_S, F_G = fit(TITLE, FB, 600), ImageFont.truetype(FR, 40), ImageFont.truetype(FR, 24)
+          F_SM = ImageFont.truetype(FR, 22)
+          lerp = lambda a, b, t: tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+          ease = lambda t: t * t * (3 - 2 * t)
+
+          def center(img, txt, font, y, fill):
+              d = ImageDraw.Draw(img); w = d.textlength(txt, font=font)
+              d.text(((W - w) / 2, y), txt, font=font, fill=fill)
+
+          def bar(img, width, y):
+              d = ImageDraw.Draw(img); x0 = (W - width) // 2
+              for i in range(width):
+                  d.line([(x0 + i, y), (x0 + i, y + 3)], fill=lerp(ACC, ACC2, i / max(width - 1, 1)))
+
+          def backdrop():
+              base = Image.new("RGB", (W, H), (0, 0, 0))
+              m = Image.new("L", (W, H), 0)
+              ImageDraw.Draw(m).ellipse((60, 400, W - 60, 1160), fill=70)
+              m = m.filter(ImageFilter.GaussianBlur(160))
+              return Image.composite(Image.new("RGB", (W, H), (0, 20, 38)), base, m)
+
+          BACK = backdrop()
+
+          # ---------------- static AROMA logo / theme background ----------------
+          def scene_static(glow=1.0):
+              base = BACK.copy(); ty = H // 2 - 90
+              g = Image.new("RGB", (W, H), (0, 0, 0)); center(g, TITLE, F_T, ty, ACC)
+              base = ImageChops.add(base, g.filter(ImageFilter.GaussianBlur(16)).point(lambda v: int(v * glow)))
+              fg = Image.new("RGB", (W, H), (0, 0, 0))
+              center(fg, TITLE, F_T, ty, (235, 252, 255)); bar(fg, 520, ty + F_T.size + 26)
+              center(fg, SUB, F_S, ty + F_T.size + 52, ACC); center(fg, TAG, F_G, H - 150, (110, 130, 140))
+              if KREL: center(fg, "Kernel " + KREL, F_G, H - 110, (90, 108, 118))
+              if BUILT: center(fg, "Built " + BUILT, F_G, H - 80, (70, 86, 96))
+              return ImageChops.add(base, fg)
+
+          scene_static().convert("RGBA").save(f"{out}/logo.png", optimize=True)
+          bg = Image.new("RGB", (W, H)); d = ImageDraw.Draw(bg)
+          for y in range(H): d.line([(0, y), (W, y)], fill=lerp((4, 8, 14), (10, 20, 34), y / H))
+          for x in range(-H, W, 46): d.line([(x, 0), (x + H, H)], fill=(10, 24, 38))
+          wm = Image.new("RGB", (W, H), (0, 0, 0)); center(wm, "MaheFooZ1710", F_G, H - 60, (28, 52, 66))
+          ImageChops.add(bg, wm).convert("RGBA").save(f"{out}/bg.png", optimize=True)
+
+          # ---------------- simplified 3D: extruded text plate with Y-axis swing ----------------
+          BAND_Y, BAND_H = H // 2 - 230, 420            # working band around the title (keeps frames fast)
+          TY = 130                                       # title top inside the band
+
+          def plate():
+              """front face + extruded side faces, flat in the text plane (RGBA, band-sized)"""
+              face = Image.new("RGBA", (W, BAND_H), (0, 0, 0, 0))
+              ImageDraw.Draw(face).text(((W - ImageDraw.Draw(face).textlength(TITLE, font=F_T)) / 2, TY), TITLE, font=F_T, fill=(235, 252, 255, 255))
+              mask = face.split()[3]
+              depth = 16; out_img = Image.new("RGBA", (W, BAND_H), (0, 0, 0, 0))
+              for i in range(depth, 0, -1):
+                  col = lerp((0, 70, 110), (0, 150, 190), 1 - i / depth) + (255,)
+                  layer = Image.new("RGBA", (W, BAND_H), col); layer.putalpha(mask)
+                  out_img.alpha_composite(layer, (int(i * 0.9), int(i * 0.9)))
+              out_img.alpha_composite(face)
+              return out_img
+
+          PLATE = plate()
+
+          def solve(A, b):
+              n = len(b); M = [row[:] + [b[i]] for i, row in enumerate(A)]
+              for c in range(n):
+                  p = max(range(c, n), key=lambda r: abs(M[r][c])); M[c], M[p] = M[p], M[c]
+                  for r in range(n):
+                      if r != c:
+                          f = M[r][c] / M[c][c]; M[r] = [M[r][k] - f * M[c][k] for k in range(n + 1)]
+              return [M[i][n] / M[i][i] for i in range(n)]
+
+          def warp(img, ang, k=0.10):
+              """rotate the plate around the vertical axis (perspective quad): angle in radians"""
+              w, h = img.size; cx, cy = w / 2, h / 2; c, s = math.cos(ang), math.sin(ang)
+              hl, hr = (h / 2) * (1 + k * s), (h / 2) * (1 - k * s)
+              quad = [(cx - cx * c, cy - hl), (cx + cx * c, cy - hr), (cx + cx * c, cy + hr), (cx - cx * c, cy + hl)]
+              src = [(0, 0), (w, 0), (w, h), (0, h)]
+              A, b = [], []
+              for (x, y), (u, v) in zip(quad, src):
+                  A.append([x, y, 1, 0, 0, 0, -u * x, -u * y]); b.append(u)
+                  A.append([0, 0, 0, x, y, 1, -v * x, -v * y]); b.append(v)
+              return img.transform((w, h), Image.PERSPECTIVE, solve(A, b), Image.BICUBIC)
+
+          def orbit(frame_rgb, phase, alpha=1.0):
+              """glowing dots travelling on a tilted ellipse around the title"""
+              layer = Image.new("RGB", (W, H), (0, 0, 0)); d = ImageDraw.Draw(layer)
+              cx, cy, rx, ry = W / 2, BAND_Y + TY + F_T.size * 0.55, 330, 70
+              for j in range(24):
+                  t = phase - j * 0.11
+                  x, y = cx + rx * math.cos(t), cy + ry * math.sin(t)
+                  fade = (1 - j / 24) * alpha * (0.55 + 0.45 * math.sin(t))
+                  r = 4 if j == 0 else 3
+                  col = lerp((0, 0, 0), lerp(ACC, ACC2, (math.sin(t) + 1) / 2), max(fade, 0))
+                  d.ellipse((x - r, y - r, x + r, y + r), fill=col)
+              layer = ImageChops.add(layer, layer.filter(ImageFilter.GaussianBlur(5)))
+              return ImageChops.add(frame_rgb, layer)
+
+          def frame3d(ang, alpha, glow, line, phase=0.0, orb=1.0):
+              base = BACK.copy()
+              p = warp(PLATE, ang)
+              plate_rgb = Image.new("RGB", (W, BAND_H), (0, 0, 0)); plate_rgb.paste(p.convert("RGB"), mask=p.split()[3])
+              a = p.split()[3].point(lambda v: int(v * alpha)); plate_rgb = Image.composite(plate_rgb, Image.new("RGB", (W, BAND_H)), a)
+              gl = Image.new("RGB", (W, BAND_H), (0, 0, 0)); tint = Image.new("RGB", (W, BAND_H), ACC); gl.paste(tint, mask=p.split()[3])
+              gl = gl.filter(ImageFilter.GaussianBlur(18)).point(lambda v: int(v * glow * 0.9))
+              band = ImageChops.add(plate_rgb, gl)
+              base.paste(ImageChops.add(base.crop((0, BAND_Y, W, BAND_Y + BAND_H)), band), (0, BAND_Y))
+              # floor reflection
+              refl = band.crop((0, 60, W, 60 + 170)).transpose(Image.FLIP_TOP_BOTTOM)
+              grad = Image.linear_gradient("L").resize((W, 170)).transpose(Image.FLIP_TOP_BOTTOM).point(lambda v: int(v * 0.28 * alpha))
+              ry0 = BAND_Y + TY + F_T.size + 112
+              region = base.crop((0, ry0, W, ry0 + 170)); base.paste(Image.composite(ImageChops.add(region, refl), region, grad), (0, ry0))
+              fg = Image.new("RGB", (W, H), (0, 0, 0)); ty = BAND_Y + TY + F_T.size
+              bar(fg, int(520 * line), ty + 38)
+              center(fg, SUB, F_S, ty + 62, ACC)
+              center(fg, "Kernel " + KREL, F_SM, H - 118, (100, 120, 130)) if KREL else None
+              center(fg, "Built " + BUILT, F_SM, H - 90, (80, 98, 108)) if BUILT else None
+              fg = fg.point(lambda v: int(v * alpha))
+              return orbit(ImageChops.add(base, fg), phase, orb * alpha)
+
+          frames = {"part0": [], "part1": []}
+          N0, N1 = 36, 48
+          for i in range(N0):                                    # intro: spin in from the side while fading up
+              t = ease(i / (N0 - 1))
+              frames["part0"].append(frame3d(ang=math.radians(-62 * (1 - t)), alpha=t, glow=0.2 + 0.8 * t, line=t, phase=i * 0.12, orb=t))
+          for i in range(N1):                                    # loop: gentle +/-20 deg swing, orbit keeps travelling
+              p = 2 * math.pi * i / N1
+              frames["part1"].append(frame3d(ang=math.radians(20) * math.sin(p), alpha=1.0, glow=0.85 + 0.25 * math.sin(p + 1.2), line=1.0, phase=N0 * 0.12 + i * (2 * math.pi / N1)))
+
+          def png(im, path):
+              im.quantize(colors=128, method=Image.FASTOCTREE, dither=Image.NONE).save(path, optimize=True)
+
+          zp = f"{out}/bootanimation.zip"
+          with zipfile.ZipFile(zp, "w", zipfile.ZIP_STORED) as z:
+              z.writestr("desc.txt", f"{W} {H} 30\np 1 0 part0\np 0 0 part1\n")
+              for part, fr in frames.items():
+                  for n, im in enumerate(fr):
+                      tmp = f"{out}/_f.png"; png(im, tmp); z.write(tmp, f"{part}/{n:04d}.png")
+              os.remove(f"{out}/_f.png")
+          frames["part0"][-1].save(f"{out}/preview_intro_end.png"); frames["part1"][N1 // 4].save(f"{out}/preview_swing.png")
+          print("brand: logo, bg, bootanimation.zip ->", out, os.path.getsize(zp) // 1024, "KB,", N0 + N1, "frames")
+          MF_BRAND_PY
+          cat > stage.sh <<'MF_STAGE_SH'
+          #!/bin/bash
+          # Assemble the MaheFooZ1710 AROMA flashable zip.
+          # env: K=kernel tree  IMG=Image path  SRC=installer sources  BR=branding dir  OUT=output dir  VER  DATE  ZIPNAME  KSRC  KVER  VARIANT(base|ksu)  FEATS(features.conf)
+          set -euo pipefail
+          W=$(mktemp -d); A=$W/zip; AK=$W/ak; AD=$A/META-INF/com/google/android/aroma
+          mkdir -p "$A" "$AK" "$OUT"
+
+          # 1) AnyKernel3 payload (kernel Image only; ramdisk is kept untouched)
+          cp -a "$K"/kernel_zip/anykernel/. "$AK"/
+          rm -f "$AK"/tools/espectrum.zip "$AK"/tools/changelog.txt "$AK"/version "$AK"/dtb.img "$AK"/dtbo.img
+          cp "$IMG" "$AK"/Image
+          cp "$SRC"/anykernel.sh "$AK"/anykernel.sh
+          sed -i 's/^setup_ak;$/mfz_hook;\nsetup_ak;/' "$AK"/tools/ak3-core.sh
+          grep -q '^mfz_hook;$' "$AK"/tools/ak3-core.sh || { echo "AK3 core patch did not apply (core changed?)"; exit 1; }
+          ( cd "$AK" && zip -r9 -q "$W"/kernel.zip META-INF tools anykernel.sh Image )
+
+          # 2) AROMA skeleton from the kernel tree (AROMA binary, fonts, icons) + our theme
+          cp -a "$K"/kernel_zip/aroma/META-INF "$A"/
+          rm -f "$A"/META-INF/CERT.* "$A"/META-INF/MANIFEST.MF
+          rm -rf "$AD"/splash
+          TH=$(ls "$AD"/themes | head -1); [ "$TH" = mahefooz ] || mv "$AD/themes/$TH" "$AD"/themes/mahefooz
+          rm -f "$AD"/themes/mahefooz/bg_old.png
+          cp "$BR"/bg.png "$AD"/themes/mahefooz/bg.png
+          cp "$BR"/logo.png "$AD"/logo.png
+          TP="$AD"/themes/mahefooz/theme.prop
+          # per-key colors (CRLF kept): bright accent needs DARK text on it, blue-on-black text is unreadable
+          tp(){ sed -i "s/^\(color\.$1[[:space:]]*=[[:space:]]*\)[^[:space:]]*/\1$2/" "$TP"; }
+          for k in selectbg selectbg_g titlebg titlebg_g dlgtitlebg_g progressglow; do tp $k '#00E5FF'; done
+          for k in selectfg titlefg; do tp $k '#001018'; done
+          tp textfg '#00E5FF'; tp scrollbar '#FF008C'; tp navbg '#0B1E26'; tp navbg_g '#0B1E26'
+          sed -e "s/@VER@/$VER/g" -e "s/@DATE@/$DATE/g" "$SRC"/aroma-config > "$A"/META-INF/com/google/android/aroma-config
+          cp "$SRC"/updater-script "$A"/META-INF/com/google/android/updater-script
+
+          cat > "$AD"/changelog.txt <<EOT
+          MaheFooZ1710 Kernel $VER
+          - Built from $KSRC
+          - Kernel version string: $KVER
+          - AROMA installer with Smart / Custom / Restore modes
+          - Backup of boot, dtb and dtbo before flashing
+          - MaheFooZ1710 boot animation, installer theme and kernel version branding
+          EOT
+          cat > "$AD"/features.txt <<EOT
+          MAHEFOOZ1710 KERNEL - $VER
+          Target : Samsung Galaxy A20 (SM-A205F), Exynos 7884
+          Source : $KSRC
+          Kernel : $KVER
+
+          Kernel
+          - HMP scheduler, interactive / intelliactive / smartmax / blu_active governors
+          - zen / bfq / cfq I/O schedulers, zram with LZ4 as default algorithm
+          - ThinLTO build, enforcing SELinux by default
+
+          Installer
+          - Smart Install: 5 styles; the default is "Baseline + Full Logging" (no tweaks, detailed report after first boot)
+          - Logging: kernel log buffer 2 MiB, installer PASS/FAIL table, early-boot snapshots, full hardware/software report (Download/MaheFooZ1710_Report_*)
+          - Custom Install: 13 groups, every tweak ON or OFF
+          - Export Device Info: read-only dump for a boot-logo / charging animation that fits this phone
+          - Remove Tweaks Only: undo boot animation / runtime tweaks, keep the kernel
+          - DTB sets prebuilt by Eureka: stock limits (default) or stock limits with a higher floor, enforcing or permissive. No overclock.
+          - Device check: only Galaxy A20 (SM-A205x) is accepted
+          - Runtime tweaks: systemless Magisk module if Magisk is found, otherwise /system/etc/init/init.mahefooz.rc
+          - Backups go to MaheFooZ1710/backup-* on internal storage
+
+          Root
+          - Your boot ramdisk is not modified, so an existing Magisk install stays.
+          - Proof: kernel string checked inside the boot partition at install; after first boot a PASS/FAIL report is saved in Download (needs Magisk/KernelSU) and only a PASS unlocks the branded boot animation
+          - Variant: $VARIANT (ksu = rsuntk KernelSU built in; do not use together with Magisk)
+
+          Credits: Eureka Team (kernel base, DTBs), AnyKernel3 (osm0sis), AROMA (amarullz)
+          EOT
+          cat > "$AD"/finish.txt <<'EOT'
+          Thank you for using MaheFooZ1710 Kernel
+
+          MaheFooZ1710(tm) TeachAddict(c)
+
+          Check the install log. If any line starts with "!!", do NOT reboot:
+          run this zip again and choose "Restore Backup".
+
+          First boot may take a minute.
+          EOT
+
+          # 3) payload dirs consumed by updater-script
+          mkdir -p "$A"/{mf,kernel,dtb,dtbo,tools,anim}
+          cp "$SRC"/install.sh "$A"/mf/install.sh
+          mkdir -p "$A"/mf/module && cp "$SRC"/module/*.sh "$A"/mf/module/
+          { cat "$FEATS"; echo "KIMG_SIZE=$(stat -c %s "$IMG")"; echo "VARIANT=$VARIANT"; } > "$A"/mf/features.conf
+          cp "$SRC"/HARDWARE_SAFETY.txt "$A"/HARDWARE_SAFETY.txt
+          cp "$K"/kernel_zip/aroma/tools/busybox "$A"/tools/busybox
+          cp "$K"/kernel_zip/aroma/kernel/update-binary "$A"/kernel/update-binary
+          cp "$W"/kernel.zip "$A"/kernel/kernel.zip
+          for s in enf perm; do for n in 3 9; do
+            mkdir -p "$A"/dtb/$s/$n; cp "$K"/kernel_zip/aroma/dtb/aosp/$s/$n/dtb.img "$A"/dtb/$s/$n/dtb.img
+          done; done
+          cp "$K"/kernel_zip/dtbo/a20/dtbo.img "$A"/dtbo/dtbo.img
+          cp "$BR"/bootanimation.zip "$A"/anim/bootanimation.zip
+
+          ( cd "$A" && zip -r9 -q "$OUT/$ZIPNAME" . )
+          # no-AROMA fallback zip (same payload, plain shell update-binary)
+          N=$W/noaroma; mkdir -p "$N"/META-INF/com/google/android
+          cp -r "$A"/mf "$A"/kernel "$A"/dtb "$A"/dtbo "$A"/tools "$A"/anim "$A"/HARDWARE_SAFETY.txt "$N"/
+          cat > "$OUT"/options.conf.example <<'EOT'
+          # MaheFooZ1710 no-AROMA options. Copy to /sdcard/MaheFooZ1710/options.conf and edit.
+          # ACTION=restore      put back the newest backup (boot/dtb/dtbo) - nothing else is read
+          # ACTION=untweak      remove boot animation + runtime tweaks, kernel stays
+          # ACTION=export       read-only dump (param, boot ramdisk, getprop) for custom logo / charging animation work
+          # Smart mode (default):   PRESET=1 Baseline + full logging (default) | 2 Balanced | 3 Smooth and Fast | 4 Battery | 5 Gaming
+          # Custom mode:            MODE=custom  then any of the keys below (missing key = first option)
+          DTB=1        # 1 stock limits | 2 stock limits + high floor | 3 do not touch DTB
+          SELINUX=1    # 1 enforcing | 2 permissive
+          PROFILE=1    # 1 balanced | 2 smooth+fast | 3 battery | 4 gaming | 5 tweaks OFF
+          FAST=1       # 1 fast app opening ON | 2 OFF
+          IOSCHED=1    # 1 zen | 2 bfq | 3 cfq
+          ANIM=1       # 1 boot animation ON after proof (needs Magisk/KernelSU) | 2 OFF | 3 ON immediately
+          BACKUP=1     # 1 backup first | 2 skip (risky)
+          DTBO=2       # 1 flash patched DTBO | 2 keep current
+          TCP=1        # 1 keep | 2 westwood | 3 bbr (ignored if the kernel lacks it)
+          MEM=1        # 1 keep | 2 swappiness 80 | 3 swappiness 100
+          USB=1        # 1 USB stability ON | 2 OFF
+          NET=1        # 1 network boost ON | 2 OFF
+          BOOT=1       # 1 boot boost ON | 2 OFF
+          EOT
+          cp "$OUT"/options.conf.example "$N"/
+          cp "$SRC"/noaroma-update-binary "$N"/META-INF/com/google/android/update-binary
+          echo "#MAGISK" > "$N"/META-INF/com/google/android/updater-script
+          NOZIP="${ZIPNAME%.zip}_noaroma.zip"
+          ( cd "$N" && zip -r9 -q "$OUT/$NOZIP" . )
+          cp "$BR"/bootanimation.zip "$OUT"/MaheFooZ1710_bootanimation_"$VARIANT".zip
+          cp "$SRC"/HARDWARE_SAFETY.txt "$OUT"/HARDWARE_SAFETY.txt
+          cp "$SRC"/module/mfz-collect.sh "$SRC"/module/mfz-diag.sh "$SRC"/mfz-pc-collect.sh "$OUT"/
+          cat > "$OUT"/HOW_TO_SEND_LOGS.txt <<'EOT'
+          MaheFooZ1710 - how to get the logs
+          1) Flash the zip (default = Baseline + Full Logging). Reboot and wait 2-3 minutes.
+          2) Open Download: MaheFooZ1710_KernelCheck_*.txt (PASS/FAIL) and MaheFooZ1710_Report_*/ (+ .tar.gz).
+             Send SUMMARY.txt and FULL_LOG.txt (or the .tar.gz). Serial/IMEI/MAC are masked automatically.
+          3) No Magisk/KernelSU? On your PC: put mfz-collect.sh, mfz-diag.sh and mfz-pc-collect.sh in one folder, enable USB debugging, run ./mfz-pc-collect.sh
+          4) In recovery: "Export Device Info" saves param + boot ramdisk + installer logs (read-only) under MaheFooZ1710/export-*.
+          5) OTG/USB problem: connect both phones, then press the module's Action button (Magisk) - the USB/charger log is inside the report.
+          6) Installer logs: /data/adb/mahefooz1710-logs/ and MaheFooZ1710/logs/ on internal storage.
+          EOT
+          ( cd "$OUT" && sha256sum "$ZIPNAME" > "$ZIPNAME.sha256" && sha256sum "$NOZIP" > "$NOZIP.sha256" )
+          echo "staged: $OUT/$ZIPNAME ($(du -h "$OUT/$ZIPNAME" | cut -f1))"
+          MF_STAGE_SH
+
+      - name: Clone kernel source and sanity-check it
+        run: |
+          set -euo pipefail
+          n=0
+          until git clone --depth=1 --single-branch --branch "$KBRANCH" "https://github.com/$KREPO.git" kernel; do
+            n=$((n+1)); [ "$n" -ge 3 ] && { echo "::error::kernel clone failed"; exit 1; }
+            rm -rf kernel; sleep 5
+          done
+          cd kernel
+          git config user.email "ci@users.noreply.github.com"; git config user.name "MaheFooZ1710 CI"
+          test -f "arch/arm64/configs/$DEFCONFIG" || { echo "::error::$DEFCONFIG not found in $KREPO@$KBRANCH"; exit 1; }
+          for f in kernel_zip/anykernel/tools/ak3-core.sh kernel_zip/aroma/tools/busybox kernel_zip/aroma/kernel/update-binary \
+                   kernel_zip/aroma/META-INF/com/google/android/update-binary kernel_zip/dtbo/a20/dtbo.img; do
+            test -s "$f" || { echo "::error::$f missing - this branch does not ship the Eureka installer assets"; exit 1; }
+          done
+          for s in enf perm; do for n in 3 9; do
+            test -s "kernel_zip/aroma/dtb/aosp/$s/$n/dtb.img" || { echo "::error::prebuilt DTB aosp/$s/$n missing"; exit 1; }
+          done; done
+          if grep -q "ksu_handle" fs/exec.c && [ ! -f KernelSU/Makefile ]; then
+            echo "::error::This branch has unconditional KernelSU hooks but no KernelSU source. Use a branch without KSU hooks (for example R15-DEV)."; exit 1
+          fi
+          # the tree vendors its own WireGuard copy: never let make re-download it (fragile network step)
+          if [ -f scripts/fetch-latest-wireguard.sh ]; then
+            test -f net/wireguard/Kconfig || { echo "::error::net/wireguard missing in the clone"; exit 1; }
+            printf '#!/bin/bash\nexit 0\n' > scripts/fetch-latest-wireguard.sh
+            touch net/wireguard/.check
+          fi
+          head -4 Makefile
+          echo "KSRC=$KREPO@$KBRANCH ($(git log -1 --format=%h))" >> "$GITHUB_ENV"
+
+      - name: Apply patches (optional)
+        if: ${{ inputs.patch_urls != '' }}
+        env:
+          PATCH_URLS: ${{ inputs.patch_urls }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/patches"
+          cd kernel
+          set -f
+          i=0
+          for url in $PATCH_URLS; do
+            case "$url" in https://*) ;; *) echo "::error::only https:// URLs are allowed: $url"; exit 1;; esac
+            i=$((i+1)); f="$GITHUB_WORKSPACE/patches/$(printf '%02d' "$i").patch"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$f" "$url" || { echo "::error::download failed: $url"; exit 1; }
+            git apply --check "$f" || { echo "::error::patch does not apply to this kernel: $url"; exit 1; }
+            git apply "$f"; echo "applied: $url"
+          done
+
+      - name: Add swap (avoids OOM at the ThinLTO link on small runners)
+        run: |
+          free -g | sed -n 1,2p
+          if [ "$(awk '/MemTotal/ {print int($2/1048576)}' /proc/meminfo)" -lt 12 ]; then
+            sudo fallocate -l 8G /mnt/mfz.swap && sudo chmod 600 /mnt/mfz.swap && sudo mkswap /mnt/mfz.swap >/dev/null && sudo swapon /mnt/mfz.swap \
+              || echo "::warning::could not enable swap"
+            free -g | sed -n 1,3p
+          fi
+
+      - name: Brand kernel source (boot banner)
+        run: |
+          set -euo pipefail
+          cd kernel
+          if grep -q 'pr_notice("%s", linux_banner);' init/main.c; then
+            sed -i 's|^\(\s*\)pr_notice("%s", linux_banner);|&\n\1pr_notice("MaheFooZ1710 TeachAddict(c) kernel for Galaxy A20\\n");|' init/main.c
+            grep -n 'MaheFooZ1710' init/main.c
+          else
+            echo "::warning::boot banner anchor not found in init/main.c - banner skipped (uname/boot animation branding still applies)"
+          fi
+
+      - name: Restore toolchain cache
+        id: tccache
+        uses: actions/cache@v4
+        with:
+          path: toolchain
+          key: toolchain-${{ inputs.toolchain }}-v1
+
+      - name: Fetch toolchain
+        if: steps.tccache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          case "$TCSEL" in
+            proton13) URL=https://github.com/kdrag0n/proton-clang ;;
+            *)        URL=https://github.com/vijaymalav564/vortex-clang ;;
+          esac
+          n=0
+          until git clone --depth=1 "$URL" toolchain; do
+            n=$((n+1)); [ "$n" -ge 3 ] && { echo "::error::toolchain clone failed"; exit 1; }
+            rm -rf toolchain; sleep 5
+          done
+          rm -rf toolchain/.git
+
+      - name: Write build environment
+        run: |
+          set -euo pipefail
+          test -x "$GITHUB_WORKSPACE/toolchain/bin/clang" || { echo "::error::toolchain/bin/clang missing"; exit 1; }
+          cat > "$GITHUB_WORKSPACE/build_env.sh" <<'ENVEOF'
+          export PATH="$GITHUB_WORKSPACE/toolchain/bin:$PATH"
+          export LD_LIBRARY_PATH="$GITHUB_WORKSPACE/toolchain/lib:${LD_LIBRARY_PATH:-}"
+          export ARCH=arm64 PLATFORM_VERSION=11 ANDROID_MAJOR_VERSION=r
+          export KBUILD_BUILD_USER=MaheFooZ1710 KBUILD_BUILD_HOST=TeachAddict
+          export CCACHE_DIR="$HOME/.ccache" CCACHE_BASEDIR="$GITHUB_WORKSPACE" CCACHE_NOHASHDIR=true CCACHE_CPP2=yes CCACHE_MAXSIZE=2G
+          export CCACHE_COMPILERCHECK="string:$(clang --version | head -1)"
+          unset LOCALVERSION
+          # -B/usr/bin keeps host tools linking with the system ld, not the toolchain's old one
+          mfz_make() {
+            make -j"$(nproc)" O=out ARCH=arm64 ANDROID_MAJOR_VERSION=r "HOSTCC=gcc -B/usr/bin" "HOSTCXX=g++ -B/usr/bin" \
+              LLVM_DIS=llvm-dis AR=llvm-ar NM=llvm-nm LD=ld.lld OBJDUMP=llvm-objdump STRIP=llvm-strip \
+              "CC=$MFZ_CC" CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+              LOCALVERSION= "$@"
+          }
+          mfz_feat() { if grep -q "^CONFIG_$1=y" out/.config; then echo 1; else echo 0; fi; }
+          mfz_verify_image() {
+            IMG=out/arch/arm64/boot/Image
+            [ -s "$IMG" ] || { echo "::error::$IMG was not built"; return 1; }
+            SZ=$(stat -c %s "$IMG"); echo "Image = $SZ bytes"
+            [ "$SZ" -gt 4000000 ] || { echo "::error::Image too small ($SZ B) - suspicious build"; return 1; }
+            [ "$SZ" -le $((MAX_IMAGE_MIB * 1048576)) ] || { echo "::error::Image is $((SZ / 1048576)) MiB, over the ${MAX_IMAGE_MIB} MiB limit (boot partition is 36 MiB and must also hold the ramdisk) - build stopped"; return 1; }
+            grep -aq -- "$LV" "$IMG" || echo "::warning::version suffix $LV not found inside Image"
+          }
+          # $1 = variant (base|ksu): Image + release + feature flags
+          mfz_collect() {
+            d="$GITHUB_WORKSPACE/images/$1"; mkdir -p "$d"
+            cp out/arch/arm64/boot/Image "$d/Image"
+            cp out/include/config/kernel.release "$d/release.txt"
+            {
+              echo "FEAT_ZEN=$(mfz_feat IOSCHED_ZEN)"; echo "FEAT_BFQ=$(mfz_feat IOSCHED_BFQ)"; echo "FEAT_CFQ=$(mfz_feat IOSCHED_CFQ)"
+              echo "FEAT_WESTWOOD=$(mfz_feat TCP_CONG_WESTWOOD)"; echo "FEAT_BBR=$(mfz_feat TCP_CONG_BBR)"; echo "FEAT_KSU=$(mfz_feat KSU)"
+              echo "KREL='$(cat out/include/config/kernel.release)'"
+              echo "KUNAME_V='$(sed -n 's/^#define UTS_VERSION "\(.*\)"/\1/p' out/include/generated/compile.h)'"
+            } > "$d/features.conf"
+            echo "[$1] release: $(cat "$d/release.txt")"; cat "$d/features.conf"
+          }
+          ENVEOF
+          if [ "$USE_CCACHE" = "true" ]; then echo 'export MFZ_CC="ccache clang"' >> "$GITHUB_WORKSPACE/build_env.sh"; else echo 'export MFZ_CC=clang' >> "$GITHUB_WORKSPACE/build_env.sh"; fi
+          # shellcheck disable=SC1091
+          source "$GITHUB_WORKSPACE/build_env.sh"
+          echo "CLANG_VER=$(clang --version | head -1)" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        if: ${{ inputs.use_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-a205f-${{ github.run_id }}
+          restore-keys: |
+            ccache-a205f-
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source "$GITHUB_WORKSPACE/build_env.sh"
+          cd kernel
+          mfz_make "$DEFCONFIG"
+          SC="./scripts/config --file out/.config"
+          $SC --disable LOCALVERSION_AUTO
+          $SC --set-str LOCALVERSION "$LV"
+          # logging kernel: 2 MiB kernel log buffer (default 512 KiB wraps before userspace starts), /proc/config.gz, debugfs, cpufreq stats, sched_debug
+          $SC --set-val LOG_BUF_SHIFT 21 -e IKCONFIG -e IKCONFIG_PROC -e DEBUG_FS -e CPU_FREQ_STAT -e SCHED_DEBUG -e PRINTK_TIME
+          if [ "$ZLZ4" = "true" ]; then
+            $SC -d ZRAM_DEF_COMP_LZO -e ZRAM_DEF_COMP_LZ4 --set-str ZRAM_DEF_COMP lz4
+          fi
+          # safe tweaks: only symbols that exist in this kernel's Kconfig; defaults (scheduler / TCP) never change
+          sym_exists() { git grep -qE "^(menu)?config[[:space:]]+$1\$" -- '*Kconfig*'; }
+          WANT=""
+          if [ "$SAFE_TWEAKS" = "true" ]; then
+            for s in IOSCHED_BFQ IOSCHED_ZEN NET_SCH_FQ NET_SCH_FQ_CODEL; do
+              if sym_exists "$s"; then WANT="$WANT $s"; else echo "skip CONFIG_$s (not in this kernel)"; fi
+            done
+            CC_ANY=0
+            for s in TCP_CONG_WESTWOOD TCP_CONG_BBR; do
+              if sym_exists "$s"; then WANT="$WANT $s"; CC_ANY=1; else echo "skip CONFIG_$s (not in this kernel)"; fi
+            done
+            if [ "$CC_ANY" = 1 ]; then WANT="$WANT TCP_CONG_ADVANCED"; fi
+            for s in $WANT; do $SC --enable "$s"; done
+          fi
+          mfz_make olddefconfig
+          echo "-- result --"
+          for s in $WANT; do
+            if grep -qE "^CONFIG_${s}=y" out/.config; then echo "applied  CONFIG_$s"; else echo "IGNORED  CONFIG_$s (dependency unmet - harmless)"; fi
+          done
+          grep -E '^CONFIG_(LOCALVERSION=|ZRAM_DEF_COMP=|DEFAULT_IOSCHED=|DEFAULT_TCP_CONG=|LOG_BUF_SHIFT=|IKCONFIG_PROC=|SCHED_DEBUG=|DEBUG_FS=)' out/.config
+          for want in CONFIG_LOG_BUF_SHIFT=21 CONFIG_IKCONFIG_PROC=y CONFIG_SCHED_DEBUG=y; do grep -qx "$want" out/.config || { echo "::error::logging option $want was not applied (dependency?)"; exit 1; }; done
+          if [ "$ZLZ4" = "true" ] && ! grep -q '^CONFIG_ZRAM_DEF_COMP="lz4"' out/.config; then
+            echo "::warning::LZ4 zram default was not applied (this branch lacks CRYPTO_LZ4 or the ZRAM option) - building with its own default"
+          fi
+
+      - name: Compile kernel
+        run: |
+          set -uo pipefail
+          # shellcheck disable=SC1091
+          source "$GITHUB_WORKSPACE/build_env.sh"
+          cd kernel
+          if command -v ccache >/dev/null; then ccache -z >/dev/null 2>&1 || true; fi
+          START=$(date +%s)
+          mfz_make Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          RC=${PIPESTATUS[0]}
+          echo "BUILD_SECS=$(( $(date +%s) - START ))" >> "$GITHUB_ENV"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::Kernel build failed (make exit $RC)"
+            { echo "### Kernel build FAILED (make exit $RC)"; echo '```'; grep -nE "error:|Error [0-9]+|undefined reference|No rule to make target" "$GITHUB_WORKSPACE/build.log" | head -15; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            grep -E "error:|undefined reference|No rule to make target" "$GITHUB_WORKSPACE/build.log" | head -5 | while IFS= read -r l; do echo "::error::$l"; done
+            echo "-------- first errors --------"
+            grep -nE "error:|Error [0-9]+|undefined reference|No rule to make target" "$GITHUB_WORKSPACE/build.log" | head -30 || true
+            echo "-------- last 60 lines --------"
+            tail -60 "$GITHUB_WORKSPACE/build.log"
+            exit "$RC"
+          fi
+          set -e
+          if command -v ccache >/dev/null; then ccache -s 2>/dev/null | grep -iE "hit|miss|cache size" || true; fi
+          mfz_verify_image
+          echo "KVER=$(cat out/include/config/kernel.release)" >> "$GITHUB_ENV"
+          mfz_collect base
+
+      - name: Package flashable zips
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source "$GITHUB_WORKSPACE/build_env.sh"
+          D=$(date +%Y.%m.%d)
+          BUILT=$(date -u +%Y%m%d-%H%M)
+          for V in base; do
+            [ -s "$GITHUB_WORKSPACE/images/$V/Image" ] || { echo "::error::no kernel image to package"; exit 1; }
+            KREL=$(cat "$GITHUB_WORKSPACE/images/$V/release.txt")
+            python3 mf-src/brand.py "$GITHUB_WORKSPACE/branding-$V" "$KREL" "$BUILT"
+            K="$GITHUB_WORKSPACE/kernel" IMG="$GITHUB_WORKSPACE/images/$V/Image" SRC="$GITHUB_WORKSPACE/mf-src" \
+              BR="$GITHUB_WORKSPACE/branding-$V" OUT="$GITHUB_WORKSPACE/release" VER="$D" DATE="$(date +%d-%m-%Y)" \
+              ZIPNAME="MaheFooZ1710_A205F_Kernel_${D}_${V}.zip" KVER="$KREL" VARIANT="$V" \
+              FEATS="$GITHUB_WORKSPACE/images/$V/features.conf" bash mf-src/stage.sh
+          done
+          cp "$GITHUB_WORKSPACE/kernel/out/.config" "$GITHUB_WORKSPACE/release/kernel.config"
+          {
+            echo "MaheFooZ1710 A205F kernel"
+            echo "source : $KSRC"
+            echo "kernel : $KVER"
+            echo "clang  : $CLANG_VER"
+            echo "built  : $(date -u +%FT%TZ)"
+            find "$GITHUB_WORKSPACE/release" -maxdepth 1 -name '*.zip' -printf 'zip    : %f\n'
+          } > "$GITHUB_WORKSPACE/release/build-info.txt"
+          cat "$GITHUB_WORKSPACE/release/build-info.txt"
+          echo "ZIP_LIST=$(find "$GITHUB_WORKSPACE/release" -maxdepth 1 -name '*.zip' -printf '%f ')" >> "$GITHUB_ENV"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaheFooZ1710_A205F_Kernel
+          path: |
+            release/*
+            build.log
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log (failure)
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: FAILED_build_log
+          path: |
+            build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Summary
+        if: ${{ always() }}
+        env:
+          STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## A205F Kernel - ${STATUS}"
+            echo "| Key | Value |"
+            echo "|-----|-------|"
+            echo "| Source | ${KSRC:-n/a} |"
+            echo "| Release | ${KVER:-n/a} |"
+            echo "| Clang | ${CLANG_VER:-n/a} |"
+            echo "| Build time | ${BUILD_SECS:-n/a}s |"
+            echo "| Zips | ${ZIP_LIST:-none} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  recovery:
+    if: ${{ inputs.build_recovery }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    env:
+      RTREE_REPO: Behrooz140/twrp_device_samsung_a20
+      RTREE_REF: 5251adf8ca4b9e7e7b4e2d1378a6a7af726e8f91
+      TWRP_BRANCH: twrp-12.1
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune -af || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib git \
+            gnupg gperf imagemagick lib32ncurses5-dev lib32readline-dev lib32z1-dev \
+            liblz4-tool libncurses5 libncurses5-dev libsdl1.2-dev libssl-dev \
+            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools xsltproc \
+            zip zlib1g-dev python3 python-is-python3 openjdk-8-jdk git-lfs repo || true
+          if ! command -v repo >/dev/null 2>&1; then
+            mkdir -p "$HOME/bin"
+            curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo > "$HOME/bin/repo"
+            chmod a+x "$HOME/bin/repo"
+            echo "$HOME/bin" >> "$GITHUB_PATH"
+          fi
+          git lfs install
+
+      - name: Sync TWRP minimal manifest
+        run: |
+          set -euo pipefail
+          mkdir -p ~/twrp && cd ~/twrp
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global color.ui false
+          repo init -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b "$TWRP_BRANCH" --depth=1
+          n=0
+          until repo sync -c -j4 --force-sync --no-clone-bundle --no-tags --optimized-fetch --prune; do
+            n=$((n+1)); [ "$n" -ge 3 ] && { echo "::error::repo sync failed 3 times"; exit 1; }
+            sleep 20
+          done
+          df -h /
+
+      - name: Place the pinned A205F device tree
+        run: |
+          set -euo pipefail
+          git clone "https://github.com/$RTREE_REPO.git" "$HOME/a20-tree"
+          git -C "$HOME/a20-tree" checkout "$RTREE_REF"
+          test -f "$HOME/a20-tree/device/samsung/a20/BoardConfig.mk" || { echo "::error::tree layout changed"; exit 1; }
+          mkdir -p ~/twrp/device/samsung
+          rm -rf ~/twrp/device/samsung/a20
+          cp -a "$HOME/a20-tree/device/samsung/a20" ~/twrp/device/samsung/a20
+          # the tree keeps its own tested kernel + dtbo pair on purpose (stock/Eureka pairs do not bring up the recovery display)
+          for f in prebuilt/Image prebuilt/dtbo.img recovery.fstab twrp_a20.mk; do test -s ~/twrp/device/samsung/a20/$f || { echo "::error::$f missing in tree"; exit 1; }; done
+          sed -i 's/^TW_DEVICE_VERSION := .*/TW_DEVICE_VERSION := MaheFooZ1710-A20/' ~/twrp/device/samsung/a20/BoardConfig.mk
+          grep -n 'TW_DEVICE_VERSION' ~/twrp/device/samsung/a20/BoardConfig.mk
+
+      - name: Build recovery image
+        working-directory: /home/runner/twrp
+        run: |
+          set -eo pipefail
+          export ALLOW_MISSING_DEPENDENCIES=true LC_ALL=C
+          # shellcheck disable=SC1091
+          source build/envsetup.sh
+          lunch twrp_a20-eng
+          mka recoveryimage -j"$(nproc --all)"
+
+      - name: Package (recovery.img + Odin tar.md5)
+        run: |
+          set -euo pipefail
+          OUT=~/twrp/out/target/product/a20
+          test -s "$OUT/recovery.img" || { echo "::error::recovery.img was not built"; exit 1; }
+          SZ=$(stat -c %s "$OUT/recovery.img"); echo "recovery.img = $SZ bytes"
+          [ "$SZ" -le 55574528 ] || { echo "::error::recovery.img is larger than the 53 MiB recovery partition"; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/recovery-out" && cd "$GITHUB_WORKSPACE/recovery-out"
+          cp "$OUT/recovery.img" MaheFooZ1710_TWRP_A205F.img
+          cp "$OUT/recovery.img" recovery.img
+          tar -H ustar -c recovery.img > MaheFooZ1710_TWRP_A205F.tar
+          # shellcheck disable=SC2094
+          md5sum MaheFooZ1710_TWRP_A205F.tar >> MaheFooZ1710_TWRP_A205F.tar
+          mv MaheFooZ1710_TWRP_A205F.tar MaheFooZ1710_TWRP_A205F.tar.md5
+          rm -f recovery.img
+          sha256sum MaheFooZ1710_TWRP_A205F.img MaheFooZ1710_TWRP_A205F.tar.md5 > SHA256SUMS.txt
+          cat > README.txt <<'EOT'
+          MaheFooZ1710 TWRP for Galaxy A20 (SM-A205F only) - TWRP 12.1, device tree pinned
+          Flash : Odin, AP slot, MaheFooZ1710_TWRP_A205F.tar.md5 (turn Auto Reboot OFF, then boot straight into recovery - usually Vol Up + Power)
+          Notes : recovery uses its own tested kernel/dtbo pair (the stock or Eureka pair does not bring up its display)
+                  /data decryption (FBE) is not supported by this recovery: use an SD card / OTG or adb sideload for zips
+                  take a backup of your current recovery and boot first
+          EOT
+          ls -l
+
+      - name: Upload recovery artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaheFooZ1710_A205F_Recovery
+          path: recovery-out/*
+          if-no-files-found: error
+          retention-days: 30
