@@ -1,0 +1,399 @@
+# MaheFooZ1710 | KinetixMedia: Ubuntu-universal VLC, MX-style dark UI, ad/bloat-free (AppImage + .deb + tar.xz), x86_64
+name: KinetixMedia Ubuntu Universal
+
+on:
+  workflow_dispatch:
+    inputs:
+      vlc_version:
+        description: VLC 3.0.x release
+        type: string
+        default: "3.0.24"
+      base_image:
+        description: Build base image (older glibc = wider compatibility)
+        type: string
+        default: "ubuntu:20.04"
+      app_name:
+        description: App display name
+        type: string
+        default: "KinetixMedia"
+      use_cache:
+        description: Reuse cached contribs (FFmpeg/x264/x265/dav1d/...)
+        type: boolean
+        default: true
+      release:
+        description: Publish a GitHub Release
+        type: boolean
+        default: false
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: kinetix-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  VLC_VER: ${{ inputs.vlc_version || '3.0.24' }}
+  BASE: ${{ inputs.base_image || 'ubuntu:20.04' }}
+  APP: ${{ inputs.app_name || 'KinetixMedia' }}
+  APPID: com.mahefooz1710.kinetixmedia
+  CACHE_REV: v2
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      USE_CACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.use_cache }}
+    steps:
+      - name: Validate inputs, free disk
+        id: prep
+        run: |
+          v='^3\.0\.[0-9]+$'; a='^[A-Za-z0-9][A-Za-z0-9._ -]*$'; b='^[a-z0-9./:_-]+$'
+          [[ $VLC_VER =~ $v ]] || { echo "::error::vlc_version must look like 3.0.24"; exit 1; }
+          [[ $APP =~ $a ]] || { echo "::error::app_name: letters, digits, space . _ - only"; exit 1; }
+          [[ $BASE =~ $b ]] || { echo "::error::bad base_image"; exit 1; }
+          echo "key=kinetix-$CACHE_REV-$VLC_VER-${BASE//[^A-Za-z0-9._-]/_}" >>"$GITHUB_OUTPUT"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h / | tail -n1
+
+      - name: Fetch VLC source
+        run: |
+          mkdir -p w
+          u="https://get.videolan.org/vlc/$VLC_VER/vlc-$VLC_VER.tar.xz"
+          curl -fsSL --retry 5 -o w/vlc.tar.xz "$u"
+          if curl -fsSL --retry 3 -o w/vlc.sha256 "$u.sha256"; then
+            (cd w && echo "$(cut -d' ' -f1 vlc.sha256)  vlc.tar.xz" | sha256sum -c -)
+          else echo "::warning::no .sha256 published for $VLC_VER"; fi
+
+      - name: Stage build scripts
+        run: |
+          mkdir -p w
+          cat > w/build.sh <<'KX_BUILD'
+          #!/usr/bin/env bash
+          # MaheFooZ1710 | in-container: contribs -> VLC -> AppDir -> AppImage/deb/tar
+          set -Eeuo pipefail
+          log(){ printf '%s | %s | BUILD | %s | %s | %s\n' "$1" "$(date -u +%FT%TZ)" "$2" "$3" "${4:--}"; }
+          trap 'rc=$?; log FAIL "line $LINENO" "$BASH_COMMAND" "exit $rc"' ERR
+          trap 'chmod -R a+rX /w 2>/dev/null; chown -R "$HOST_UID:$HOST_GID" /w 2>/dev/null || true' EXIT
+          export DEBIAN_FRONTEND=noninteractive
+          J=$(nproc); SRC=/w/src/vlc-$VLC_VER; C=/w/cache; A=/w/AppDir; DIST=/w/dist; BIN=kinetixmedia
+          export PATH="$C/tools/build/bin:$PATH"
+
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends \
+            build-essential ca-certificates curl xz-utils unzip file pkg-config patchelf python3 git zstd \
+            autoconf automake libtool libtool-bin autopoint gettext bison flex gperf m4 yasm nasm cmake ninja-build \
+            librsvg2-bin desktop-file-utils dpkg-dev \
+            qtbase5-dev qtbase5-private-dev libqt5svg5-dev libqt5x11extras5-dev \
+            libx11-dev libxext-dev libxv-dev libxinerama-dev libxpm-dev libxcb1-dev libxcb-composite0-dev \
+            libxcb-keysyms1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xv0-dev libxcb-xkb-dev \
+            libxcb-xinput-dev libxcb-xfixes0-dev libxcb-glx0-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libgl-dev libegl-dev libgles-dev libglx-dev libopengl-dev \
+            libasound2-dev libpulse-dev libva-dev libvdpau-dev libdrm-dev libdbus-1-dev libudev-dev \
+            libfreetype6-dev libfontconfig1-dev libpng-dev zlib1g-dev libffi-dev libglib2.0-dev libxau-dev x11proto-dev
+
+          mkdir -p /w/src && tar -xJf /w/vlc.tar.xz -C /w/src
+          [ -d "$SRC" ] || { log FAIL tarball "$SRC missing" "unexpected archive layout"; exit 1; }
+
+          # contribs (ffmpeg, x264/x265, dav1d, libass, ...) built once, cached as one unit
+          if [ ! -f "$C/.ok" ]; then
+            mkdir -p "$C/tools" /w/native
+            ( cd "$C/tools" && "$SRC/extras/tools/bootstrap" && make -j"$J" )
+            ( cd /w/native && "$SRC/contrib/bootstrap" --prefix="$C/contrib" --enable-soxr && make -j"$J" )
+            touch "$C/.ok"
+          fi
+          [ -d "$C/contrib/lib" ] || { log FAIL contrib "$C/contrib/lib missing" "bad cache or failed contrib build"; exit 1; }
+
+          sub(){ python3 - "$@" <<'PY'
+          import sys
+          f,a,b=sys.argv[1:4]
+          s=open(f,encoding='utf-8',errors='surrogateescape').read()
+          if a not in s: sys.exit("patch miss: %s: %s"%(f,a))
+          open(f,'w',encoding='utf-8',errors='surrogateescape').write(s.replace(a,b))
+          PY
+          }
+          Q=$SRC/modules/gui/qt
+          setdef(){ python3 - "$SRC" "$@" <<'PY'
+          import sys,re,os
+          root,name,new=sys.argv[1:4]
+          pat=re.compile(r'(add_\w+\(\s*"%s"\s*,\s*)([^,]+?)(\s*,)'%re.escape(name)); n=0
+          for d in ('src','modules'):
+              for dp,_,fs in os.walk(os.path.join(root,d)):
+                  for f in fs:
+                      if f.endswith(('.c','.cpp')):
+                          p=os.path.join(dp,f); s=open(p,encoding='utf-8',errors='surrogateescape').read()
+                          t,k=pat.subn(lambda m:m.group(1)+new+m.group(3),s)
+                          if k: open(p,'w',encoding='utf-8',errors='surrogateescape').write(t); n+=k
+          if not n: sys.exit("setdef miss: "+name)
+          PY
+          }
+          # defaults: Hindi audio/English subs, HQ audio, MX-style minimal dark UI, no tray/notify/cone/updates/extensions
+          setdef audio-language '"hin,hi"'; setdef sub-language '"eng,en"'
+          setdef audio-resampler '"soxr"'; setdef audio-replay-gain-mode '"track"'
+          setdef freetype-bold true; setdef sub-margin 24
+          setdef qt-dark-palette true; setdef qt-minimal-view true; setdef qt-bgcone false; setdef qt-system-tray false
+          setdef qt-notification NOTIFICATION_NEVER; setdef qt-continue 2; setdef qt-max-volume 200
+          setdef qt-slider-colours '"100;181;246;33;150;243;255;179;0;244;67;54"'
+          setdef qt-icon-change false; setdef qt-autoload-extensions false; setdef qt-updates-notif false; setdef qt-privacy-ask false
+          sub "$Q/qt.cpp" 'static const QColor darkColor  (33, 33, 33);' 'static const QColor darkColor  (24, 24, 24);'
+          sub "$Q/qt.cpp" 'static const QColor baseColor  (18, 18, 18);' 'static const QColor baseColor  (10, 10, 10);'
+          sub "$Q/qt.cpp" 'QColor accentColor (42, 130, 218);' 'QColor accentColor (33, 150, 243);'
+          sub "$Q/qt.cpp" 'app.setWindowIcon( QIcon::fromTheme( "vlc", QIcon( ":/logo/vlc256.png" ) ) );' \
+            'app.setWindowIcon( QIcon::fromTheme( "'"$APPID"'", QIcon( ":/logo/vlc256.png" ) ) );
+              app.setStyleSheet( QStringLiteral( "QToolTip{background:#212121;color:#fff;border:1px solid #2196f3;padding:3px;}QMenu{background:#212121;color:#fff;border:1px solid #333;}QMenu::item:selected{background:#2196f3;}QMenuBar::item:selected{background:#2196f3;}QScrollBar:vertical{background:#181818;width:10px;}QScrollBar::handle:vertical{background:#424242;border-radius:5px;min-height:24px;}QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}" ) );'
+          sub "$Q/main_interface.cpp" 'VLC media player' "$APP"
+          sub "$Q/menus.cpp" 'VLC media player' "$APP"
+
+          # original icon set (no cone) -> every size VLC embeds/installs
+          R(){ rsvg-convert -w "$1" -h "$1" /w/icon.svg -o "$2"; }
+          for s in 16 32 48 128 256; do for f in "$SRC"/share/icons/${s}x${s}/*.png; do R "$s" "$f"; done; done
+          R 512 "$SRC/share/vlc512x512.png"
+          for f in "$SRC"/modules/gui/qt/pixmaps/prefs/spref_cone_*_64.png; do R 64 "$f"; done
+
+          mkdir -p /w/build && cd /w/build
+          CFLAGS="-O3 -pipe -fno-plt -g0" CXXFLAGS="-O3 -pipe -fno-plt -g0" LDFLAGS="-Wl,-O1,--as-needed" \
+          "$SRC/configure" --prefix=/usr --with-contrib="$C/contrib" \
+            --disable-nls --disable-update-check --disable-debug --disable-skins2 --disable-addonmanagermodules --disable-vlm \
+            --enable-qt --enable-xcb --enable-libva --enable-vdpau --enable-alsa --enable-pulse --enable-dbus \
+            --enable-avcodec --enable-avformat --enable-swscale --enable-postproc --enable-soxr >/w/configure.log 2>&1 || { tail -n 60 /w/configure.log; exit 1; }
+          make -j"$J"
+          rm -rf "$A"; make DESTDIR="$A" install
+
+          # bundle: deps of binaries + every plugin dir + Qt; host keeps GPU/audio/font stack
+          mkdir -p /w/ldbin; cd /w/ldbin
+          curl -fsSL --retry 5 -o linuxdeploy-x86_64.AppImage https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+          curl -fsSL --retry 5 -o linuxdeploy-plugin-qt-x86_64.AppImage https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+          curl -fsSL --retry 5 -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          curl -fsSL --retry 5 -o runtime-x86_64 https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          chmod +x ./*; cd /w
+          sed "s/@VER@/$VLC_VER/g;s/@APP@/$APP/g" /w/AppRun >/w/AppRun.final; chmod +x /w/AppRun.final
+          DEPS=(); for d in "$A"/usr/lib/vlc/plugins/*/; do DEPS+=("--deploy-deps-only=$d"); done
+          export APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=1 PATH="/w/ldbin:$PATH" LD_LIBRARY_PATH="$A/usr/lib"
+          QMAKE=$(ls /usr/lib/qt5/bin/qmake /usr/lib/x86_64-linux-gnu/qt5/bin/qmake 2>/dev/null | head -n1); export QMAKE
+          /w/ldbin/linuxdeploy-x86_64.AppImage --appdir "$A" --executable "$A/usr/bin/vlc" "${DEPS[@]}" \
+            --custom-apprun=/w/AppRun.final \
+            --exclude-library 'libva*' --exclude-library 'libvdpau*' --exclude-library 'libpulse*' --exclude-library 'libasound*' \
+            --exclude-library 'libdrm*' --exclude-library 'libGL*' --exclude-library 'libEGL*' --exclude-library 'libOpenGL*' \
+            --exclude-library 'libgbm*' --exclude-library 'libfontconfig*' --exclude-library 'libfreetype*' --plugin qt
+          cd "$A"
+          rm -rf usr/translations usr/share/locale usr/share/man usr/share/doc usr/include usr/lib/pkgconfig usr/share/vlc/skins2 \
+                 usr/share/applications usr/share/metainfo usr/share/icons usr/share/kde4 usr/lib/vlc/libcompat.a \
+                 usr/share/vlc/lua/sd usr/share/vlc/lua/http usr/share/vlc/lua/extensions usr/share/vlc/lua/intf
+          rm -f usr/lib/vlc/plugins/services_discovery/lib{podcast,sap,mtp}_plugin.so
+          for p in libavcodec_plugin libsoxr_plugin libqt_plugin libdav1d_plugin 'libvaapi*' 'libvdpau*'; do
+            find usr/lib/vlc/plugins -name "$p.so" | grep -q . || { log FAIL plugin "$p missing from bundle" "feature not compiled in; check configure.log"; exit 1; }
+          done
+          find usr -name '*.la' -delete -o -name '*.a' -delete
+          find usr/lib/vlc/plugins -name '*.so' -exec patchelf --set-rpath '$ORIGIN/../../..' {} +
+          patchelf --set-rpath '$ORIGIN/../lib' usr/bin/vlc
+          find usr -type f -exec sh -c 'file -b "$1" | grep -q "^ELF.*not stripped" && strip --strip-unneeded "$1" || true' _ {} \;
+          LD_LIBRARY_PATH="$A/usr/lib" usr/lib/vlc/vlc-cache-gen "$A/usr/lib/vlc/plugins"   # last step touching plugins: cache keys on mtime+size
+          bad=$(find usr -type f \( -name '*.so*' -o -path 'usr/bin/vlc' \) -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u || true)
+          [ -z "$bad" ] || { log FAIL ldd "unresolved libs" "$(echo "$bad" | tr '\n' ';')"; exit 1; }
+
+          # metadata, icons, desktop entry
+          install -d usr/share/applications
+          for s in 16 32 48 128 256 512; do install -d "usr/share/icons/hicolor/${s}x${s}/apps"; R "$s" "usr/share/icons/hicolor/${s}x${s}/apps/$APPID.png"; done
+          R 256 "$A/$APPID.png"; cp "$A/$APPID.png" "$A/.DirIcon"
+          MIME=$(sed -e 's/#.*//' "$SRC/share/vlc.desktop.mimetypes" | awk 'NF{printf "%s;",$1}')
+          cat >"$A/$APPID.desktop" <<DESK
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=$APP
+          GenericName=Media Player
+          Comment=Offline-first media player by MaheFooZ1710
+          Exec=$BIN --started-from-file %U
+          TryExec=$BIN
+          Icon=$APPID
+          Terminal=false
+          Categories=AudioVideo;Player;Video;Audio;
+          Keywords=media;video;audio;player;
+          MimeType=$MIME
+          StartupWMClass=vlc
+          X-AppImage-Version=$VLC_VER
+          DESK
+          desktop-file-validate "$A/$APPID.desktop" || log WARN desktop-file "validation warnings" "see above"
+          cp "$A/$APPID.desktop" usr/share/applications/
+          printf 'app=%s\nid=%s\nvlc=%s\nbase=%s\nbuilt=%s\nby=MaheFooZ1710\n' "$APP" "$APPID" "$VLC_VER" "$(. /etc/os-release; echo "$PRETTY_NAME")" "$(date -u +%FT%TZ)" >usr/share/$BIN-build-info
+          cd /w
+
+          # packages: AppImage + deb (declares host GPU/audio libs) + portable tar
+          rm -rf "$DIST"; mkdir -p "$DIST"
+          ARCH=x86_64 /w/ldbin/appimagetool --no-appstream --runtime-file /w/ldbin/runtime-x86_64 "$A" "$DIST/$BIN-$VLC_VER-x86_64.AppImage"
+          GL=$(getconf GNU_LIBC_VERSION | cut -d' ' -f2)
+          rm -rf /w/deb; install -d /w/deb/DEBIAN /w/deb/opt /w/deb/usr/bin /w/deb/usr/share
+          cp -a "$A" /w/deb/opt/$BIN
+          ln -s /opt/$BIN/AppRun /w/deb/usr/bin/$BIN
+          cp -a "$A/usr/share/applications" "$A/usr/share/icons" /w/deb/usr/share/
+          sed -i "s#^Exec=.*#Exec=/usr/bin/$BIN --started-from-file %U#;/^TryExec=/d" /w/deb/usr/share/applications/$APPID.desktop
+          cat >/w/deb/DEBIAN/control <<CTL
+          Package: $BIN
+          Version: $VLC_VER+kx$RUN_NUM
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Maintainer: MaheFooZ1710 <noreply@users.noreply.github.com>
+          Installed-Size: $(du -sk /w/deb/opt | cut -f1)
+          Depends: libc6 (>= $GL), libstdc++6, libgl1, libegl1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libdbus-1-3, libasound2 | libasound2t64, libpulse0, libva2, libva-drm2, libva-x11-2, libvdpau1, libdrm2, libfontconfig1, libfreetype6
+          Recommends: mesa-va-drivers
+          Description: $APP - offline-first VLC-based media player
+           Self-contained VLC $VLC_VER build (FFmpeg, x264/x265, dav1d, VA-API/VDPAU).
+           Hindi audio and English subtitles preferred by default. Built by MaheFooZ1710.
+          CTL
+          printf '#!/bin/sh\nset -e\ncommand -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true\ncommand -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true\nexit 0\n' >/w/deb/DEBIAN/postinst
+          chmod 755 /w/deb/DEBIAN/postinst
+          dpkg-deb --root-owner-group -Zxz --build /w/deb "$DIST/${BIN}_${VLC_VER}+kx${RUN_NUM}_amd64.deb"
+          XZ_OPT='-T0 -6' tar -C /w --transform "s,^AppDir,$APP," -cJf "$DIST/$BIN-$VLC_VER-linux-x86_64.tar.xz" AppDir
+          ( cd "$DIST" && sha256sum -- * >SHA256SUMS && cat SHA256SUMS )
+          log OK "done" "$(du -sh "$DIST" | cut -f1) in dist" -
+          KX_BUILD
+          cat > w/AppRun <<'KX_APPRUN'
+          #!/bin/sh
+          # MaheFooZ1710 | @APP@ launcher: env + diag log (STATUS | TIMESTAMP | LAYER | COMPONENT | DETAIL | ROOT_CAUSE)
+          H=$(dirname "$(readlink -f "$0")"); APPDIR=$H; export APPDIR
+          export LD_LIBRARY_PATH="$H/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export XDG_DATA_DIRS="$H/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+          for f in "$H"/apprun-hooks/*.sh; do [ -r "$f" ] && . "$f"; done
+          export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
+          D=$(xdg-user-dir DOWNLOAD 2>/dev/null); [ -d "$D" ] || D="$HOME/Downloads"; [ -d "$D" ] || D="$HOME"
+          LOG="$D/kinetixmedia-diag.log"; T=$(mktemp "${TMPDIR:-/tmp}/kx.XXXXXX") || T=/dev/null
+          now(){ date -u +%Y-%m-%dT%H:%M:%SZ; }
+          L(){ printf '%s | %s | %s | %s | %s | %s\n' "$1" "$(now)" "$2" "$3" "$4" "$5" >>"$LOG" 2>/dev/null; }
+          [ -f "$LOG" ] && [ "$(wc -c <"$LOG")" -gt 2097152 ] && mv -f "$LOG" "$LOG.1"
+          [ -r /etc/os-release ] && . /etc/os-release
+          L INFO LAUNCH kinetixmedia "vlc-@VER@ host=${PRETTY_NAME:-unknown} session=${XDG_SESSION_TYPE:-unknown} glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)" -
+          ls /dev/dri/renderD* >/dev/null 2>&1 || L WARN HWACCEL drm "no /dev/dri/renderD* node" "no GPU render node: software decode only"
+          LC=$(/sbin/ldconfig -p 2>/dev/null)
+          echo "$LC" | grep -q 'libva\.so\.2' || L WARN HWACCEL vaapi "libva.so.2 missing on host" "install libva2 and mesa-va-drivers or intel-media-va-driver"
+          echo "$LC" | grep -q 'libvdpau\.so\.1' || L WARN HWACCEL vdpau "libvdpau.so.1 missing on host" "install libvdpau1 (NVIDIA/legacy GPUs)"
+          "$H/usr/bin/vlc" --file-logging --logmode=text --logfile="$T" --log-verbose=2 "$@"; rc=$?
+          awk -v ts="$(now)" '
+          /^[A-Za-z0-9_.-]+ (error|warning): /{
+            m=$1; st=($2=="error:")?"FAIL":"WARN"; d=$0; sub(/^[^:]*: /,"",d); gsub(/\|/,"/",d); d=substr(d,1,300)
+            l="CORE"
+            if (m ~ /^(glx|gl|egl|xcb|x11|xvideo|vaapi|vdpau|vout|video|swscale|drm|libplacebo|opengl|postproc|deinterlace)/) l="VIDEO"
+            else if (m ~ /^(alsa|pulse|aout|audio|jack|oss|samplerate|spatializer|equalizer)/) l="AUDIO"
+            else if (m ~ /^(avcodec|libvpx|x26|dav1d|faad|flac|vorbis|opus|theora|subsdec|zvbi|mpg123|decoder|libass)/) l="DECODER"
+            else if (m ~ /^(access|file|http|smb|nfs|ftp|live555|stream|prefetch|avformat|mkv|mp4|ts|ogg|avi|demux|adaptive|subtitle)/) l="INPUT"
+            else if (m ~ /^(qt|dbus|mpris|hotkeys|lua|skins)/) l="GUI"
+            x=tolower(d); c="-"
+            if (x ~ /cannot load|undefined symbol|shared object|dlopen/) c="missing or incompatible shared library"
+            else if (x ~ /vaapi|va-api|libva|vdpau/) c="GPU driver or VA-API/VDPAU unavailable; software decode used"
+            else if (x ~ /opengl|glx|egl|display|xcb|x server/) c="GL/display stack unavailable"
+            else if (x ~ /alsa|pulse|audio (output|server|device)|aout/) c="audio server or device unreachable"
+            else if (x ~ /permission denied|access denied/) c="file permission denied"
+            else if (x ~ /no such file|not found|cannot open/) c="path or file missing"
+            else if (x ~ /unsupported|no suitable decoder|unknown codec|codec not supported/) c="unsupported codec or format"
+            else if (x ~ /corrupt|invalid|damaged|truncated|premature/) c="damaged or malformed media"
+            k=l m d; if (seen[k]++ || n++ >= 200) next
+            printf "%s | %s | %s | %s | %s | %s\n", st, ts, l, m, d, c
+          }' "$T" >>"$LOG" 2>/dev/null
+          [ "$T" = /dev/null ] || rm -f "$T"
+          if [ "$rc" -eq 0 ]; then L OK LAUNCH kinetixmedia "exit=0" -; else L FAIL LAUNCH kinetixmedia "exit=$rc" "see preceding VIDEO/AUDIO/DECODER/INPUT lines"; fi
+          exit "$rc"
+          KX_APPRUN
+          cat > w/icon.svg <<'KX_ICON'
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f172a"/><stop offset="1" stop-color="#1e293b"/></linearGradient><linearGradient id="a" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#6366f1"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="url(#g)"/><path d="M196 148v216l176-108z" fill="url(#a)"/><path d="M128 184a160 160 0 0 0 0 144M92 148a208 208 0 0 0 0 216" fill="none" stroke="url(#a)" stroke-width="22" stroke-linecap="round" opacity=".55"/></svg>
+          KX_ICON
+
+      - name: Restore contrib cache
+        if: env.USE_CACHE == 'true'
+        uses: actions/cache@v6
+        with:
+          path: w/cache
+          key: ${{ steps.prep.outputs.key }}
+
+      - name: Build (containerized)
+        env:
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          docker run --rm --init -e VLC_VER -e APP -e APPID -e RUN_NUM \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "$PWD/w:/w" "$BASE" bash /w/build.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kinetix-dist
+          path: w/dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: build-logs
+          path: w/configure.log
+          if-no-files-found: ignore
+
+  smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.ubuntu == 'latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["20.04", "22.04", "24.04", "latest"]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kinetix-dist
+          path: dist
+      - name: Install .deb + run on bare ubuntu:${{ matrix.ubuntu }}
+        env:
+          U: ${{ matrix.ubuntu }}
+        run: |
+          cat > smoke.sh <<'KX_SMOKE'
+          #!/bin/sh
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends xz-utils >/dev/null
+          apt-get install -y -qq --no-install-recommends /dist/*.deb >/dev/null
+          printf 'RIFF\144\037\000\000WAVEfmt \020\000\000\000\001\000\001\000\100\037\000\000\100\037\000\000\001\000\010\000data\100\037\000\000' >/tmp/a.wav
+          head -c 8000 /dev/zero | tr '\0' '\200' >>/tmp/a.wav
+          kinetixmedia --version | head -1
+          kinetixmedia --list | grep -q avcodec
+          kinetixmedia --list | grep -q 'qt'
+          timeout 120 kinetixmedia -I dummy --aout=dummy --vout=dummy --play-and-exit /tmp/a.wav
+          grep -q '^OK | ' "$HOME/kinetixmedia-diag.log"
+          tail -n 5 "$HOME/kinetixmedia-diag.log"
+          mkdir /t && tar -xJf /dist/*.tar.xz -C /t
+          R=$(echo /t/*/AppRun); "$R" --version | head -1
+          echo SMOKE_OK
+          KX_SMOKE
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/smoke.sh:/smoke.sh:ro" "ubuntu:$U" sh /smoke.sh
+
+  release:
+    needs: [build, smoke]
+    if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kinetix-dist
+          path: dist
+      - name: Sign (optional) and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GPG_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASS: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [ -n "$GPG_KEY" ]; then
+            printf '%s' "$GPG_KEY" | gpg --batch --import
+            for f in dist/*; do
+              gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASS" --armor --detach-sign "$f"
+            done
+          else echo "::notice::GPG_PRIVATE_KEY not set: unsigned release (SHA256SUMS only)"; fi
+          if [[ $GITHUB_REF == refs/tags/* ]]; then TAG=$GITHUB_REF_NAME; X=()
+          else TAG="v$VLC_VER-kx$GITHUB_RUN_NUMBER"; X=(--target "$GITHUB_SHA"); fi
+          gh release create "$TAG" dist/* "${X[@]}" --title "$APP $VLC_VER ($TAG)" --notes "Ubuntu 20.04+ (x86_64), VLC $VLC_VER, FFmpeg/x264/x265/dav1d bundled, VA-API/VDPAU via host drivers.
+          - .deb (recommended): sudo apt install ./kinetixmedia_*.deb
+          - AppImage: needs libfuse2 on 22.04+ (sudo apt install libfuse2 or libfuse2t64), or run with --appimage-extract-and-run
+          - tar.xz: extract, run ./AppRun
+          Diagnostics: ~/Downloads/kinetixmedia-diag.log. Built by MaheFooZ1710."
