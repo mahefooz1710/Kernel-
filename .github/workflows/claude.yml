@@ -19,10 +19,9 @@ jobs:
       (github.event_name == 'issues' && (contains(github.event.issue.body, '@claude') || contains(github.event.issue.title, '@claude')))
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       issues: write
-      id-token: write
       actions: read
     steps:
       - name: Checkout repository
@@ -37,7 +36,8 @@ jobs:
           anthropic_api_key: ${{ secrets.OPENROUTER_API_KEY }}
           claude_args: |
             --model openrouter/free
-            --max-turns 10
+            --permission-mode plan
+            --max-turns 5
         env:
           ANTHROPIC_BASE_URL: https://openrouter.ai/api
           ANTHROPIC_AUTH_TOKEN: ${{ secrets.OPENROUTER_API_KEY }}
