@@ -1,4 +1,4 @@
-# Android VLC (Kinetix Media) -- kit v2.1.0. This single file IS the whole build kit (scripts, patch engine, Kotlin overlay are embedded below); nothing else to copy.
+# Android VLC (MFZ A/V Player) -- kit v2.2.0. This single file IS the whole build kit (scripts, patch engine, Kotlin overlay are embedded below); nothing else to copy.
 # Setup: put this file at .github/workflows/android-vlc.yml in your repo. It then builds by itself on every push of this file (and on v* tags) -- nothing to run by hand.
 # build_mode "single" (default) builds one arm64-v8a APK (small download, fits most phones). "bundle" builds every ABI plus a universal APK -- much bigger total.
 # Result: an artifact you can download from the Actions run, AND (for push/tag runs) a GitHub Release you can open and download straight on your phone.
@@ -6,7 +6,7 @@
 # One-time repo setting if the Release step fails: Settings > Actions > General > Workflow permissions > Read and write.
 # Optional signing secrets: KEYSTORE_BASE64 (base64 -w0 release.jks), KEYSTORE_PASSWORD, KEY_ALIAS (store and key password must match).
 # Without secrets the APK is signed with a throwaway key (installable, cannot update an older install).
-name: Android VLC (Kinetix Media)
+name: Android VLC (MFZ A/V Player)
 
 on:
   workflow_dispatch:
@@ -16,13 +16,13 @@ on:
         default: 05e137a9666e490a2dc6bca53bfdb6b805217053
       app_name:
         description: App name (shown in launcher)
-        default: Kinetix Media
+        default: MFZ A/V Player
       app_id:
         description: Application ID
-        default: com.mahefooz1710.kinetixmedia
+        default: com.mahefooz1710.mfzavplayer
       version_name:
         description: Version name
-        default: 1.1.0
+        default: 1.2.0
       build_mode:
         description: "single = one small APK for most phones (recommended, keeps the download under ~100MB). bundle = every CPU type, much bigger total download."
         type: choice
@@ -77,7 +77,7 @@ jobs:
       IN_SKIP: ${{ inputs.skip_patches }}
       IN_LOCALES: ${{ inputs.strip_library_locales }}
       BUILD_NUMBER: ${{ github.run_number }}
-      APK_PREFIX: KinetixMedia
+      APK_PREFIX: MFZAVPlayer
     defaults:
       run:
         shell: bash
@@ -92,8 +92,8 @@ jobs:
           {
             echo "KIT=$RUNNER_TEMP/kit"
             echo "UPSTREAM_REF=${IN_UPSTREAM_REF:-05e137a9666e490a2dc6bca53bfdb6b805217053}"
-            echo "APP_NAME=${IN_APP_NAME:-Kinetix Media}"
-            echo "APP_ID=${IN_APP_ID:-com.mahefooz1710.kinetixmedia}"
+            echo "APP_NAME=${IN_APP_NAME:-MFZ A/V Player}"
+            echo "APP_ID=${IN_APP_ID:-com.mahefooz1710.mfzavplayer}"
             echo "VERSION_NAME=${ver:-1.0.0}"
             case "${IN_BUILD_MODE:-single}" in
               bundle) mode_abis="all" ;;
@@ -102,9 +102,9 @@ jobs:
             echo "ABIS=${IN_ABIS:-$mode_abis}"
             echo "SKIP_PATCHES=${IN_SKIP:-}"
             echo "LOCALE_FILTERS=${IN_LOCALES:-true}"
-            echo "KIT_VERSION=2.1.0"
+            echo "KIT_VERSION=2.2.0"
           } >> "$GITHUB_ENV"
-          echo "### Android VLC kit v2.1.0" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Android VLC kit v2.2.0" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Write kit - build scripts (1/2)
         run: |
@@ -158,7 +158,7 @@ jobs:
           check_re LOCALE_FILTERS "${LOCALE_FILTERS:-0}" '^(0|1|true|false)$'
           check_re UPSTREAM_REF "${UPSTREAM_REF:?}" '^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$'
           check_re APP_ID "${APP_ID:?}" '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$'
-          check_re APP_NAME "${APP_NAME:?}" '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,29}$'
+          check_re APP_NAME "${APP_NAME:?}" '^[A-Za-z0-9][A-Za-z0-9 ./_-]{0,29}$'
           check_re VERSION_NAME "${VERSION_NAME:?}" '^[0-9A-Za-z._-]{1,30}$'
           check_re ABIS "${ABIS:?}" '^(all|universal|(arm64-v8a|armeabi-v7a|x86_64|x86)(,(arm64-v8a|armeabi-v7a|x86_64|x86))*)$'
           rm -rf "$SRC"; mkdir -p "$SRC"; cd "$SRC" || exit 1
@@ -443,10 +443,10 @@ jobs:
           KIT = pathlib.Path(os.environ.get("KIT", pathlib.Path(__file__).resolve().parent.parent))
           E = os.environ.get
           APP_ID, APP_NAME = E("APP_ID", "com.mahefooz1710.kinetixmedia"), E("APP_NAME", "Kinetix Media")
-          KIT_VERSION = "2.1.0"  # bump this on every meaningful change to the patch set
+          KIT_VERSION = "2.2.0"  # bump this on every meaningful change to the patch set
           VERSION_NAME, BUILD_NUMBER = E("VERSION_NAME", "1.0.0"), int(E("BUILD_NUMBER") or 0)
           ABIS, APK_PREFIX = E("ABIS", "arm64-v8a"), E("APK_PREFIX", "KinetixMedia")
-          MIN_SDK, TARGET_SDK, BRAND = "28", "34", "MaheFooZ1710"
+          MIN_SDK, TARGET_SDK, BRAND = "28", "36", "MaheFooZ1710"
           SKIP = {x for x in E("SKIP_PATCHES", "").split(",") if x}
           LOCALE_FILTERS = E("LOCALE_FILTERS", "") in ("1", "true")
           MODE = "verify" if "--verify" in sys.argv else "dry" if "--dry-run" in sys.argv else "apply"
@@ -724,19 +724,22 @@ jobs:
               done("SKIPPED" if same else "APPLIED", str(dst.relative_to(SRC)), what)
 
 
-          def _switch(key, default, title, summary):
-              return (f'        <SwitchPreferenceCompat android:defaultValue="{default}" android:key="{key}" android:summary="@string/{summary}" '
-                      f'android:title="@string/{title}" app:iconSpaceReserved="false" />\n')
-
-
-          def _list(key, default, title, entries, values):
-              return (f'        <ListPreference android:defaultValue="{default}" android:entries="@array/{entries}" android:entryValues="@array/{values}" '
+          KINETIX_ROW_ANCHOR = """        <Preference
+                          android:title="@string/audio_prefs_category"
+                          android:key="audio_category"
+                          android:icon="@drawable/ic_pref_audio"
+                          android:fragment="org.videolan.television.ui.preferences.PreferencesAudio"/>
+          """
+          KINETIX_ROW_NEW = KINETIX_ROW_ANCHOR + """        <Preference
+                          android:title="@string/kx_category"
+                          android:key="kinetix_category"
           KX_EOF
 
       - name: Write kit - patch engine (3/3)
         run: |
           cat >> "$KIT/scripts/patches.py" <<'KX_EOF'
-                      f'android:key="{key}" android:title="@string/{title}" app:iconSpaceReserved="false" app:useSimpleSummaryProvider="true" />\n')
+                          android:icon="@drawable/ic_pref_kinetix"/>
+          """
 
 
           def overlay():
@@ -744,27 +747,67 @@ jobs:
                   for f in sorted((KIT / "overlay/kotlin" / mod).glob("*.kt")):
                       _copy(f, SRC / rel / f.name, "overlay source")
               _copy(KIT / "overlay/res/values/strings_kinetix.xml", SRC / "application/resources/src/main/res/values/strings_kinetix.xml", "overlay resource")
+              _copy(KIT / "overlay/res/xml/preferences_kinetix.xml", SRC / "application/vlc-android/res/xml/preferences_kinetix.xml", "overlay resource")
+              _copy(KIT / "overlay/res/drawable/ic_pref_kinetix.xml", SRC / "application/resources/src/main/res/drawable/ic_pref_kinetix.xml", "overlay resource")
               sub("application/app/src/main/java/org/videolan/mobile/app/VLCApplication.kt",
                   "        setupApplication()\n        super.onCreate()\n",
                   "        setupApplication()\n        super.onCreate()\n        com.mahefooz1710.kinetix.KinetixDiag.start(this)\n", "start diagnostics + root guard + brightness sync")
-              cat = ('    <PreferenceCategory android:title="@string/kx_category">\n'
-                     + _switch("kx_diag_log", "true", "kx_diag_title", "kx_diag_summary")
-                     + _switch("kx_brightness_sync", "true", "kx_bright_title", "kx_bright_summary")
-                     + _switch("kx_refresh_sync", "true", "kx_refresh_title", "kx_refresh_summary")
-                     + _switch("kx_thermal_guard", "true", "kx_thermal_title", "kx_thermal_summary")
-                     + _list("kx_audio_profile", "off", "kx_profile_title", "kx_profile_entries", "kx_profile_values")
-                     + _list("kx_stereo_mode", "0", "kx_stereo_title", "kx_stereo_entries", "kx_stereo_values")
-                     + _switch("kx_loudness_guard", "true", "kx_guard_title", "kx_guard_summary")
-                     + _switch("kx_vol_normalize", "false", "kx_norm_title", "kx_norm_summary")
-                     + _switch("kx_smart_cache", "true", "kx_cache_title", "kx_cache_summary")
-                     + _switch("kx_root_mode", "false", "kx_root_title", "kx_root_summary")
-                     + '    </PreferenceCategory>\n\n')
-              anchor = '    <PreferenceCategory android:title="@string/video_prefs_category">\n'
-              sub("application/vlc-android/res/xml/preferences.xml", anchor, cat + anchor, "settings toggles (Kinetix category)")
+              # Settings row: same pattern as Audio/Video/Subtitles (a tappable Preference wired by key in onPreferenceTreeClick),
+              # so "Kinetix" is its own organized page instead of a pile of switches dropped on the main settings screen.
+              sub("application/vlc-android/res/xml/preferences.xml", KINETIX_ROW_ANCHOR, KINETIX_ROW_NEW, "settings row: Kinetix category (tappable, own page)")
+              sub("application/vlc-android/src/org/videolan/vlc/gui/preferences/PreferencesFragment.kt",
+                  '"audio_category" -> loadFragment(PreferencesAudio())\n',
+                  '"audio_category" -> loadFragment(PreferencesAudio())\n            "kinetix_category" -> loadFragment(com.mahefooz1710.kinetix.PreferencesKinetix())\n',
+                  "wire the Kinetix settings row to its page")
               overlay_hooks()
 
 
           # ---------------------------------------------------------------- features wired into upstream code
+          def remove_remote_access_entry():
+              # Removes only the Settings entry point; KEY_ENABLE_REMOTE_ACCESS already defaults to false and nothing else
+              # flips it, so with no way to turn it on the local web-control server can never start. The module stays
+              # linked (removing it cleanly would need touching several files for little size gain) -- just unreachable.
+              sub("application/vlc-android/res/xml/preferences.xml", """        <Preference
+                          android:title="@string/remote_access"
+                          android:key="remote_access_category"
+                          android:icon="@drawable/ic_pref_remote_access"
+                          android:fragment="org.videolan.television.ui.preferences.PreferencesRemoteAccess"/>
+          """, "", "remove remote-access settings entry (feature stays default-off and unreachable)")
+
+
+          def player_defaults():
+              # Default aspect ratio: "Best Fit" (may letterbox) -> "Fit Screen" (always fills the screen; can crop/stretch
+              # content whose aspect ratio does not match the display). Three fallbacks share this default.
+              sub("application/vlc-android/src/org/videolan/vlc/gui/video/VideoPlayerActivity.kt",
+                  "service?.mediaplayer?.videoScale ?: MediaPlayer.ScaleType.SURFACE_BEST_FIT",
+                  "service?.mediaplayer?.videoScale ?: MediaPlayer.ScaleType.SURFACE_FIT_SCREEN", "default aspect ratio: Fit Screen (1/3)")
+              sub("application/vlc-android/src/org/videolan/vlc/gui/video/VideoPlayerActivity.kt",
+                  "MediaPlayer.ScaleType.entries[settings.getInt(VIDEO_RATIO, MediaPlayer.ScaleType.SURFACE_BEST_FIT.ordinal)]",
+                  "MediaPlayer.ScaleType.entries[settings.getInt(VIDEO_RATIO, MediaPlayer.ScaleType.SURFACE_FIT_SCREEN.ordinal)]", "default aspect ratio: Fit Screen (2/3)")
+              sub("application/vlc-android/src/org/videolan/vlc/gui/video/VideoPlayerResizeDelegate.kt",
+                  "var selectedSize = MediaPlayer.ScaleType.entries.indexOf(MediaPlayer.ScaleType.SURFACE_BEST_FIT)",
+                  "var selectedSize = MediaPlayer.ScaleType.entries.indexOf(MediaPlayer.ScaleType.SURFACE_FIT_SCREEN)", "default aspect ratio: Fit Screen (3/3)")
+
+              # Volume HUD: show dBFS (20*log10(fraction), the standard way audio software expresses level relative to full
+              # scale: 0dB = unity, negative = quieter, positive = the app's volume-boost headroom) instead of a 0-100 number.
+              sub("application/vlc-android/src/org/videolan/vlc/gui/video/VideoPlayerOverlayDelegate.kt",
+                  'volumeValueText.text = "$volume%"',
+                  'volumeValueText.text = if (volume <= 0) "-\u221e dB" else String.format(java.util.Locale.US, "%+.1f dB", 20.0 * kotlin.math.log10(volume / 100.0))',
+                  "volume HUD shows dBFS instead of a percentage")
+
+              # Lock screen: pressing physical Volume Up while locked unlocks instead of raising the volume (Volume Down is unchanged).
+              sub("application/vlc-android/src/org/videolan/vlc/gui/video/VideoPlayerActivity.kt",
+                  """            KeyEvent.KEYCODE_VOLUME_UP -> {
+                          volumeUp()
+                          return true
+                      }
+          """, """            KeyEvent.KEYCODE_VOLUME_UP -> {
+                          if (isLocked) overlayDelegate.unlockScreen() else volumeUp()
+                          return true
+                      }
+          """, "Volume Up unlocks the screen while locked")
+
+
           def brightness():
               sub("application/vlc-android/src/org/videolan/vlc/gui/video/VideoTouchDelegate.kt",
                   """        val brightnesstemp = if (lp.screenBrightness != -1f)
@@ -823,13 +866,15 @@ jobs:
 
           # ---------------------------------------------------------------- icons
           def icons():
+          KX_EOF
+          cat >> "$KIT/scripts/patches.py" <<'KX_EOF'
               sys.path.insert(0, str(KIT / "scripts"))
               import icons as ic
               changed = ic.apply(SRC, MODE)
               done("APPLIED" if changed else "SKIPPED", "application/**/res", f"original launcher/logo/banner assets ({changed} files)")
 
 
-          STEPS = [identity, sdk, english_only, no_pip, defaults, slide_speed, brightness, rebrand_colors, polish_ui, abi, lint, overlay, icons, locale_filters]
+          STEPS = [identity, sdk, english_only, no_pip, defaults, slide_speed, brightness, player_defaults, remove_remote_access_entry, rebrand_colors, polish_ui, abi, lint, overlay, icons, locale_filters]
           OPTIONAL = {"locale_filters": LOCALE_FILTERS}
 
           if __name__ == "__main__":
@@ -1036,7 +1081,7 @@ jobs:
               return changed + 1
           KX_EOF
 
-      - name: Write kit - Kotlin overlay (app module) (1/2)
+      - name: Write kit - Kotlin overlay (app module) (1/3)
         run: |
           mkdir -p "$(dirname "$KIT/overlay/kotlin/app/KinetixBrightness.kt")"
           cat > "$KIT/overlay/kotlin/app/KinetixBrightness.kt" <<'KX_EOF'
@@ -1177,6 +1222,7 @@ jobs:
                       if (!isPlayer(activity)) return
                       KinetixDiag.log(KxStatus.PASS, "PLAYBACK", "VideoPlayerActivity", "started")
                       KinetixBrightness.attach(activity)
+                      KinetixHud.attach(activity)
                       if (Build.VERSION.SDK_INT >= 29) KinetixThermal.start(activity)
                       KinetixDiag.async { KinetixRoot.onPlaybackStart(ctx) }
                   }
@@ -1184,6 +1230,7 @@ jobs:
                       if (!isPlayer(activity)) return
                       KinetixDiag.log(KxStatus.PASS, "PLAYBACK", "VideoPlayerActivity", "stopped")
                       KinetixBrightness.detach(activity)
+                      KinetixHud.detach(activity)
                       KinetixRefresh.restore(activity)
                       if (Build.VERSION.SDK_INT >= 29) KinetixThermal.stop(activity)
                       KinetixDiag.async {
@@ -1256,13 +1303,13 @@ jobs:
                   val hot = thermal >= 3 || (!tempC.isNaN() && tempC > 45.0)
                   log(if (hot) KxStatus.FAIL else KxStatus.PASS, "THERMAL", "state", "thermal_status=$thermal battery_temp=${tempC}C", if (hot) "device is hot: decoder may throttle" else "-")
                   val freeMb = try {
-                      StatFs(Environment.getDataDirectory().path).availableBytes / mb
-                  } catch (t: Throwable) {
           KX_EOF
 
-      - name: Write kit - Kotlin overlay (app module) (2/2)
+      - name: Write kit - Kotlin overlay (app module) (2/3)
         run: |
           cat >> "$KIT/overlay/kotlin/app/KinetixDiag.kt" <<'KX_EOF'
+                      StatFs(Environment.getDataDirectory().path).availableBytes / mb
+                  } catch (t: Throwable) {
                       -1L
                   }
                   log(if (freeMb in 0..499) KxStatus.FAIL else KxStatus.PASS, "STORAGE", "data", "free=${freeMb}MB", if (freeMb in 0..499) "under 500MB free: cache and thumbnails may fail" else "-")
@@ -1354,6 +1401,85 @@ jobs:
                   val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                   dir.mkdirs()
                   File(dir, FILE).writeBytes(bytes)
+              }
+          }
+          KX_EOF
+          mkdir -p "$(dirname "$KIT/overlay/kotlin/app/KinetixHud.kt")"
+          cat > "$KIT/overlay/kotlin/app/KinetixHud.kt" <<'KX_EOF'
+          package com.mahefooz1710.kinetix
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Color
+          import android.os.BatteryManager
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.FrameLayout
+          import android.widget.TextView
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.WeakHashMap
+
+          /** Small clock + battery readout shown during playback. Added as a plain TextView over the existing content
+           * view (no layout file is touched), so it cannot conflict with or break any existing screen. */
+          object KinetixHud {
+              private val views = WeakHashMap<Activity, TextView>()
+              private val tickers = WeakHashMap<Activity, Runnable>()
+              private val handler = Handler(Looper.getMainLooper())
+              private val clock = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+
+              fun attach(a: Activity) {
+                  if (!KinetixRoot.prefs(a).getBoolean("kx_clock_overlay", true) || views.containsKey(a)) return
+                  val density = a.resources.displayMetrics.density
+                  val tv = TextView(a).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 11f
+                      setShadowLayer(3f, 0f, 1f, Color.BLACK)
+                      setPadding((6 * density).toInt(), (2 * density).toInt(), (6 * density).toInt(), (2 * density).toInt())
+                      alpha = 0.85f
+                  }
+                  val lp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  lp.gravity = Gravity.TOP or Gravity.END
+                  lp.topMargin = (26 * density).toInt()
+                  lp.rightMargin = (10 * density).toInt()
+                  try {
+                      a.findViewById<ViewGroup>(android.R.id.content).addView(tv, lp)
+                  } catch (t: Throwable) {
+                      KinetixDiag.log(KxStatus.FAIL, "UI", "clock-overlay", "could not attach: ${t.javaClass.simpleName}", "content view not ready yet")
+                      return
+                  }
+                  views[a] = tv
+                  val r = object : Runnable {
+                      override fun run() {
+                          tick(a, tv)
+                          handler.postDelayed(this, 1000)
+                      }
+                  }
+                  tickers[a] = r
+                  handler.post(r)
+              }
+
+              private fun tick(a: Activity, tv: TextView) {
+                  val bat = try {
+                      a.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  } catch (t: Throwable) {
+                      null
+                  }
+                  val level = bat?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                  val scale = bat?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                  val pct = if (level >= 0 && scale > 0) level * 100 / scale else -1
+                  val time = clock.format(Date())
+                  tv.text = if (pct >= 0) "$time   $pct%" else time
+              }
+
+              fun detach(a: Activity) {
+                  tickers.remove(a)?.let { handler.removeCallbacks(it) }
+                  views.remove(a)?.let { tv -> (tv.parent as? ViewGroup)?.removeView(tv) }
               }
           }
           KX_EOF
@@ -1470,6 +1596,9 @@ jobs:
               }
           }
           KX_EOF
+
+      - name: Write kit - Kotlin overlay (app module) (3/3)
+        run: |
           mkdir -p "$(dirname "$KIT/overlay/kotlin/app/KinetixThermal.kt")"
           cat > "$KIT/overlay/kotlin/app/KinetixThermal.kt" <<'KX_EOF'
           package com.mahefooz1710.kinetix
@@ -1537,7 +1666,9 @@ jobs:
           object KinetixRefresh {
               fun sync(a: Activity, fps: Float) {
                   if (fps < 10f || fps > 120f) return
-                  if (!a.getSharedPreferences(a.packageName + "_preferences", Context.MODE_PRIVATE).getBoolean("kx_refresh_sync", true)) return
+                  val prefs = a.getSharedPreferences(a.packageName + "_preferences", Context.MODE_PRIVATE)
+                  if (!prefs.getBoolean("kx_refresh_sync", true)) return
+                  if (prefs.getBoolean("kx_battery_saver", false)) return // matching refresh rate costs a mode switch; skip it to save power
                   val display = (a.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).getDisplay(Display.DEFAULT_DISPLAY) ?: return
                   val cur = display.mode
                   val best = display.supportedModes
@@ -1606,12 +1737,14 @@ jobs:
                   if (filters.isNotEmpty()) out.add("--audio-filter=" + filters.joinToString(":"))
                   val stereo = pref.getString("kx_stereo_mode", "0")?.toIntOrNull() ?: 0
                   if (stereo in 1..7) out.add("--stereo-mode=$stereo")
+                  val batterySaver = pref.getBoolean("kx_battery_saver", false) ||
+                      (ctx.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).isPowerSaveMode
                   if (pref.getBoolean("kx_smart_cache", true)) {
                       val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
                       val mi = ActivityManager.MemoryInfo()
                       am.getMemoryInfo(mi)
                       val gb = mi.totalMem / (1024.0 * 1024.0 * 1024.0)
-                      val ms = if (am.isLowRamDevice || gb < 3.0) 1000 else if (gb < 6.0) 1500 else 2500
+                      val ms = if (batterySaver) 800 else if (am.isLowRamDevice || gb < 3.0) 1000 else if (gb < 6.0) 1500 else 2500
                       out.add("--file-caching=$ms")
                   }
                   KxBus.log("PASS", "AUDIO", "libvlc-options", out.joinToString(" "))
@@ -1768,6 +1901,19 @@ jobs:
               }
           }
           KX_EOF
+          mkdir -p "$(dirname "$KIT/overlay/kotlin/vlc-android/PreferencesKinetix.kt")"
+          cat > "$KIT/overlay/kotlin/vlc-android/PreferencesKinetix.kt" <<'KX_EOF'
+          package com.mahefooz1710.kinetix
+
+          import org.videolan.vlc.R
+          import org.videolan.vlc.gui.preferences.BasePreferenceFragment
+
+          /** "Kinetix" settings page: tap-through from the main Settings list, same pattern as Audio/Video/Subtitles. */
+          class PreferencesKinetix : BasePreferenceFragment() {
+              override fun getXml() = R.xml.preferences_kinetix
+              override fun getTitleId() = R.string.kx_category
+          }
+          KX_EOF
 
       - name: Write kit - Kotlin overlay (resources + player modules) and strings (2/2)
         run: |
@@ -1775,7 +1921,7 @@ jobs:
           cat > "$KIT/overlay/res/values/strings_kinetix.xml" <<'KX_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
-              <string name="kx_category" translatable="false">Kinetix</string>
+              <string name="kx_category" translatable="false">MFZ Tweaks</string>
               <string name="kx_diag_title" translatable="false">Diagnostic log</string>
               <string name="kx_diag_summary" translatable="false">Save a structured device and playback log to Downloads/KinetixMedia_diag.log</string>
               <string name="kx_bright_title" translatable="false">Brightness sync</string>
@@ -1784,6 +1930,8 @@ jobs:
               <string name="kx_refresh_summary" translatable="false">Match the screen refresh rate to the video frame rate for smooth motion and lower panel power. The screen may flash briefly when it switches</string>
               <string name="kx_thermal_title" translatable="false">Thermal guard</string>
               <string name="kx_thermal_summary" translatable="false">Warn when the device overheats during video playback</string>
+              <string name="kx_battsaver_title" translatable="false">Battery saver profile</string>
+              <string name="kx_battsaver_summary" translatable="false">Smaller decoder cache and no refresh-rate switching, to use less power. Also turns on automatically when the system battery saver is on</string>
               <string name="kx_profile_title" translatable="false">Sound profile (applies on next start)</string>
               <string name="kx_stereo_title" translatable="false">Channel mode (applies on next start)</string>
               <string-array name="kx_profile_entries" translatable="false">
@@ -1830,8 +1978,59 @@ jobs:
               <string name="kx_cache_summary" translatable="false">File cache sized to device RAM. Applies on next app start</string>
               <string name="kx_root_title" translatable="false">Root performance mode</string>
               <string name="kx_root_summary" translatable="false">Rooted devices only. While a video plays: trim caches and raise storage read-ahead. Original values are restored when playback stops</string>
+              <string name="kx_clock_title" translatable="false">On-screen clock</string>
+              <string name="kx_clock_summary" translatable="false">Small clock and battery percentage in the corner while a video plays</string>
               <string name="kx_quality_title" translatable="false">Quality Inspector</string>
           </resources>
+          KX_EOF
+          mkdir -p "$(dirname "$KIT/overlay/res/xml/preferences_kinetix.xml")"
+          cat > "$KIT/overlay/res/xml/preferences_kinetix.xml" <<'KX_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <androidx.preference.PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+                                                xmlns:app="http://schemas.android.com/apk/res-auto"
+                                                android:key="kinetix_category"
+                                                android:title="@string/kx_category">
+              <SwitchPreferenceCompat android:defaultValue="true" android:key="kx_diag_log" android:summary="@string/kx_diag_summary" android:title="@string/kx_diag_title" app:iconSpaceReserved="false" />
+              <SwitchPreferenceCompat android:defaultValue="true" android:key="kx_brightness_sync" android:summary="@string/kx_bright_summary" android:title="@string/kx_bright_title" app:iconSpaceReserved="false" />
+              <SwitchPreferenceCompat android:defaultValue="true" android:key="kx_refresh_sync" android:summary="@string/kx_refresh_summary" android:title="@string/kx_refresh_title" app:iconSpaceReserved="false" />
+              <SwitchPreferenceCompat android:defaultValue="true" android:key="kx_thermal_guard" android:summary="@string/kx_thermal_summary" android:title="@string/kx_thermal_title" app:iconSpaceReserved="false" />
+              <SwitchPreferenceCompat android:defaultValue="false" android:key="kx_battery_saver" android:summary="@string/kx_battsaver_summary" android:title="@string/kx_battsaver_title" app:iconSpaceReserved="false" />
+              <SwitchPreferenceCompat android:defaultValue="true" android:key="kx_clock_overlay" android:summary="@string/kx_clock_summary" android:title="@string/kx_clock_title" app:iconSpaceReserved="false" />
+              <ListPreference android:defaultValue="off" android:entries="@array/kx_profile_entries" android:entryValues="@array/kx_profile_values" android:key="kx_audio_profile" android:title="@string/kx_profile_title" app:iconSpaceReserved="false" app:useSimpleSummaryProvider="true" />
+              <ListPreference android:defaultValue="0" android:entries="@array/kx_stereo_entries" android:entryValues="@array/kx_stereo_values" android:key="kx_stereo_mode" android:title="@string/kx_stereo_title" app:iconSpaceReserved="false" app:useSimpleSummaryProvider="true" />
+              <SwitchPreferenceCompat android:defaultValue="true" android:key="kx_loudness_guard" android:summary="@string/kx_guard_summary" android:title="@string/kx_guard_title" app:iconSpaceReserved="false" />
+              <SwitchPreferenceCompat android:defaultValue="false" android:key="kx_vol_normalize" android:summary="@string/kx_norm_summary" android:title="@string/kx_norm_title" app:iconSpaceReserved="false" />
+              <SwitchPreferenceCompat android:defaultValue="true" android:key="kx_smart_cache" android:summary="@string/kx_cache_summary" android:title="@string/kx_cache_title" app:iconSpaceReserved="false" />
+              <SwitchPreferenceCompat android:defaultValue="false" android:key="kx_root_mode" android:summary="@string/kx_root_summary" android:title="@string/kx_root_title" app:iconSpaceReserved="false" />
+          </androidx.preference.PreferenceScreen>
+          KX_EOF
+          mkdir -p "$(dirname "$KIT/overlay/res/drawable/ic_pref_kinetix.xml")"
+          cat > "$KIT/overlay/res/drawable/ic_pref_kinetix.xml" <<'KX_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+                  android:width="24dp"
+                  android:height="24dp"
+                  android:viewportWidth="48"
+                  android:viewportHeight="48">
+              <path
+                      android:fillColor="?attr/colorControlNormal"
+                      android:pathData="M20,15 L20,33 L35,24 Z" />
+              <path
+                      android:strokeColor="?attr/colorControlNormal"
+                      android:strokeWidth="3.2"
+                      android:strokeLineCap="round"
+                      android:pathData="M7,16 L16,16" />
+              <path
+                      android:strokeColor="?attr/colorControlNormal"
+                      android:strokeAlpha="0.6"
+                      android:strokeWidth="3.2"
+                      android:strokeLineCap="round"
+                      android:pathData="M4,24 L16,24" />
+              <path
+                      android:strokeColor="?attr/colorControlNormal"
+                      android:strokeWidth="3.2"
+                      android:strokeLineCap="round"
+                      android:pathData="M7,32 L16,32" />
+          </vector>
           KX_EOF
 
       - name: Set up JDK 17
