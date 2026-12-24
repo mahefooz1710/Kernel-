@@ -2143,20 +2143,9 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: |
-            set -eu
             echo "Downloaded APK files:"
             find apks -type f -name '*.apk' -print
-            apk=$(find apks -type f -name '*-x86_64.apk' -print -quit)
-            [ -n "$apk" ] || apk=$(find apks -type f -name '*-all.apk' -print -quit)
-            [ -n "$apk" ] || apk=$(find apks -type f -name '*.apk' -print -quit)
-            [ -n "$apk" ] || { echo "::error::No APK was found in the downloaded artifact"; exit 1; }
-            echo "Installing emulator-compatible APK: $apk"
-            pkg="$APP_ID"
-            adb install -r -t "$apk"
-            adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1
-            sleep 8
-            adb exec-out screencap -p > "$RUNNER_TEMP/kinetix-screenshot.png"
-            adb uninstall "$pkg" || true
+            set -eu; apk="$(find apks -type f -name '*-x86_64.apk' -print -quit)"; [ -n "$apk" ] || apk="$(find apks -type f -name '*-all.apk' -print -quit)"; [ -n "$apk" ] || apk="$(find apks -type f -name '*.apk' -print -quit)"; [ -n "$apk" ] || { echo "::error::No APK was found in the downloaded artifact"; exit 1; }; echo "Installing emulator-compatible APK: $apk"; pkg="$APP_ID"; adb install -r -t "$apk"; adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1; sleep 8; adb exec-out screencap -p > "$RUNNER_TEMP/kinetix-screenshot.png"; adb uninstall "$pkg" || true
 
       - name: Upload screenshot
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
