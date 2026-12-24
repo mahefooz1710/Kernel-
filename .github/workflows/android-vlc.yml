@@ -73,6 +73,7 @@ jobs:
       IN_VERSION_NAME: ${{ inputs.version_name }}
       IN_BUILD_MODE: ${{ inputs.build_mode }}
       IN_ABIS: ${{ inputs.abis }}
+      IN_CAPTURE_SCREENSHOT: ${{ inputs.capture_screenshot }}
       NDK_VERSION: ${{ inputs.ndk_version }}
       IN_SKIP: ${{ inputs.skip_patches }}
       IN_LOCALES: ${{ inputs.strip_library_locales }}
@@ -103,7 +104,14 @@ jobs:
               bundle) mode_abis="all" ;;
               *) mode_abis="arm64-v8a" ;;
             esac
-            echo "ABIS=${IN_ABIS:-$mode_abis}"
+            effective_abis="${IN_ABIS:-$mode_abis}"
+            if [ "${IN_CAPTURE_SCREENSHOT:-false}" = "true" ]; then
+              case ",${effective_abis}," in
+                *,x86_64,*|*,all,*|*,universal,* ) ;;
+                * ) effective_abis="x86_64" ;;
+              esac
+            fi
+            echo "ABIS=$effective_abis"
             echo "SKIP_PATCHES=${IN_SKIP:-}"
             echo "LOCALE_FILTERS=${IN_LOCALES:-true}"
             echo "KIT_VERSION=2.2.0"
@@ -2135,10 +2143,16 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: |
-            apk=$(find apks -maxdepth 1 -name '*-arm64-v8a.apk' -o -maxdepth 1 -name '*-all.apk' | head -1)
-            [ -n "$apk" ] || apk=$(find apks -maxdepth 1 -name '*.apk' | head -1)
+            set -euo pipefail
+            echo "Downloaded APK files:"
+            find apks -type f -name '*.apk' -print
+            apk=$(find apks -type f -name '*-x86_64.apk' -print -quit)
+            [ -n "$apk" ] || apk=$(find apks -type f -name '*-all.apk' -print -quit)
+            [ -n "$apk" ] || apk=$(find apks -type f -name '*.apk' -print -quit)
+            [ -n "$apk" ] || { echo "::error::No APK was found in the downloaded artifact"; exit 1; }
+            echo "Installing emulator-compatible APK: $apk"
             pkg="$APP_ID"
-            adb install -r "$apk"
+            adb install -r -t "$apk"
             adb shell monkey -p "$pkg" -c android.intent.category.LAUNCHER 1
             sleep 8
             adb exec-out screencap -p > "$RUNNER_TEMP/kinetix-screenshot.png"
