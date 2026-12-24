@@ -2143,7 +2143,7 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: |
-            set -euo pipefail
+            set -eu
             echo "Downloaded APK files:"
             find apks -type f -name '*.apk' -print
             apk=$(find apks -type f -name '*-x86_64.apk' -print -quit)
