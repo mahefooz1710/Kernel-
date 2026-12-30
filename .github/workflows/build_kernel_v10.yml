@@ -67,6 +67,16 @@ on:
         required: false
         default: true
         type: boolean
+      tcp_cc:
+        description: "Default TCP congestion control: stock = defconfig default; BBR sirf Android 13/14 (4.19) par available hai"
+        required: true
+        default: "stock"
+        type: choice
+        options:
+          - "stock"
+          - "cubic"
+          - "westwood"
+          - "bbr"
       use_ccache:
         description: "ccache use karo (rebuild fast, cache GitHub me save hota hai)"
         required: false
@@ -346,6 +356,7 @@ jobs:
           KSERIES: ${{ steps.cfg.outputs.kseries }}
           LV: ${{ steps.cfg.outputs.localversion }}
           SAFE_TWEAKS: ${{ inputs.safe_tweaks }}
+          TCP_CC: ${{ inputs.tcp_cc }}
           REMOVE_NFC: ${{ inputs.remove_nfc }}
         run: |
           set -euo pipefail
@@ -413,10 +424,36 @@ jobs:
             for s in $WANT; do $SC --enable "$s"; done
           fi
 
+          # Optional default TCP congestion control; "stock" preserves the defconfig selection.
+          case "$TCP_CC" in
+            stock) ;;
+            cubic|westwood|bbr)
+              CC_SYMBOL="TCP_CONG_${TCP_CC^^}"
+              DEFAULT_SYMBOL="DEFAULT_${TCP_CC^^}"
+              if ! sym_exists "$CC_SYMBOL" || ! sym_exists "$DEFAULT_SYMBOL"; then
+                echo "::error::TCP congestion control '$TCP_CC' is not supported by this kernel branch"
+                exit 1
+              fi
+              $SC --enable TCP_CONG_ADVANCED
+              $SC --enable "$CC_SYMBOL"
+              $SC --enable "$DEFAULT_SYMBOL"
+              ;;
+            *)
+              echo "::error::Unknown tcp_cc '$TCP_CC'"
+              exit 1
+              ;;
+          esac
+
           make "${MAKE_ARGS[@]}" olddefconfig
 
           grep -q '^CONFIG_QCA_CLD_WLAN=y' out/.config || { echo "::error::QCA_CLD_WLAN=y nahi bana (WiFi inline zaroori hai)"; exit 1; }
           echo "WiFi: CONFIG_QCA_CLD_WLAN=y (built-in)"
+          if [ "$TCP_CC" != "stock" ]; then
+            grep -Fqx "CONFIG_DEFAULT_TCP_CONG=\"$TCP_CC\"" out/.config || { echo "::error::Default TCP congestion control '$TCP_CC' config nahi hua"; exit 1; }
+            echo "Default TCP congestion control: $TCP_CC"
+          else
+            echo "Default TCP congestion control: defconfig default"
+          fi
 
           # zram default compressor lzo -> lz4 (4.4 me Kconfig default nahi hai; LZ4 kernel me compiled hai)
           if grep -q '^CONFIG_CRYPTO_LZ4=y' out/.config && grep -q 'default_compressor = "lzo"' drivers/block/zram/zram_drv.c; then
