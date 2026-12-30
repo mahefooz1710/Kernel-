@@ -273,7 +273,7 @@ jobs:
               echo "FEAT_WESTWOOD=$(mfz_feat TCP_CONG_WESTWOOD)"
               echo "FEAT_BBR=$(mfz_feat TCP_CONG_BBR)"
               echo "FEAT_KSU=$(mfz_feat KSU)"
-    echo "FEAT_F2FS=$(mfz_feat F2FS_FS_ENCRYPTION)"
+              echo "FEAT_F2FS=$(mfz_feat F2FS_FS_ENCRYPTION)"
             } > "$d/features.conf"
             echo "[$1] release: $(cat "$d/release.txt")"
             cat "$d/features.conf"
